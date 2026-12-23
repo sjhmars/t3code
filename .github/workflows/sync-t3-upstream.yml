@@ -24,22 +24,42 @@ jobs:
           ref: main
           fetch-depth: 0
 
-      - name: Merge upstream main into the fork
+      - name: Sync upstream changes except GitHub workflows
         shell: bash
         run: |
           set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          marker=.github/t3-upstream-revision
+          base=$(git show "HEAD:$marker")
+          [[ "$base" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid upstream revision"; exit 1; }
           git fetch --no-tags https://github.com/pingdotgg/t3code.git refs/heads/main
           upstream=$(git rev-parse FETCH_HEAD)
-          if git merge-base --is-ancestor "$upstream" HEAD; then
+          if [[ "$upstream" == "$base" ]]; then
             echo "Already up to date." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          if ! git merge --no-ff -m "chore: sync pingdotgg/t3code at ${upstream:0:12}" "$upstream"; then
-            echo "::error::Merge failed. Resolve conflicts locally. No changes were pushed."
-            git diff --name-only --diff-filter=U
+          if ! git merge-base --is-ancestor "$base" "$upstream"; then
+            echo "::error::Upstream history changed. Review the recorded revision before syncing."
             exit 1
           fi
+
+          # Apply only the upstream delta. A merge parent would bring in workflow history.
+          # Treat renames across the exclusion boundary as independent additions/deletions.
+          if ! git diff --binary --full-index --no-renames --no-ext-diff --no-textconv \
+            "$base" "$upstream" -- . ':(exclude).github/workflows' ":(exclude)$marker" |
+            git apply --cached --3way --allow-empty --whitespace=nowarn; then
+            echo "::error::Cannot apply the upstream changes cleanly. Nothing was pushed."
+            git diff --cached --name-only --diff-filter=U
+            exit 1
+          fi
+          printf '%s\n' "$upstream" > "$marker"
+          git add -- "$marker"
+          if ! git diff --cached --quiet HEAD -- .github/workflows; then
+            echo "::error::Refusing to modify fork workflows."
+            exit 1
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore: sync pingdotgg/t3code at ${upstream:0:12} without workflows"
           git push origin HEAD:refs/heads/main
-          echo "Merged pingdotgg/t3code@$upstream into main." >> "$GITHUB_STEP_SUMMARY"
+          echo "Synced pingdotgg/t3code@$upstream without workflows." >> "$GITHUB_STEP_SUMMARY"
