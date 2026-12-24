@@ -191,3 +191,12 @@ describe("searchSettings", () => {
     }
   });
 });
+
+it("keeps the privacy policy and operator exports but removes product tracking", () => {
+  const ids = (query: string) => searchSettings(query).map((item) => item.id);
+  expect(ids("privacy")).toContain("privacy-policy");
+  expect(ids("OTLP")).toContain("telemetry-export");
+  for (const query of ["telemetry", "analytics", "crash reports", "tracking"]) {
+    expect(ids(query)).not.toContain("telemetry");
+  }
+});

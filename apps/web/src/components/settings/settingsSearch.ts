@@ -884,16 +884,6 @@ const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("notification toast popup completion input approval failure")],
   },
   {
-    id: "telemetry",
-    title: msg("Telemetry"),
-    to: "/settings/general",
-    searchTerms: [
-      msg(
-        "privacy analytics usage data tracking opt out diagnostics crash reports off minimal full",
-      ),
-    ],
-  },
-  {
     id: "language",
     title: msg("Language"),
     to: "/settings/general",
@@ -1180,7 +1170,7 @@ const SETTINGS_SEARCH_ITEMS = [
     id: "privacy-policy",
     title: msg("Privacy policy"),
     to: "/settings/about",
-    searchTerms: [msg("Legal"), msg("telemetry analytics usage data tracking legal opt out")],
+    searchTerms: [msg("Legal")],
   },
   {
     id: "telemetry-export",
