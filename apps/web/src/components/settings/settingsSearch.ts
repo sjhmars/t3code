@@ -1036,7 +1036,7 @@ const SETTINGS_SEARCH_ITEMS = [
     scope: "environment-defaults",
     searchTerms: [
       msg(
-        "balanced performance battery saver advanced git fetch provider health refresh host power monitor idle policy",
+        "balanced performance battery saver advanced provider health refresh host power monitor idle policy",
       ),
     ],
   },
@@ -1487,17 +1487,6 @@ const SETTINGS_SEARCH_ITEMS = [
       msg("Server environment"),
       `version control git ${SOURCE_CONTROL_HOST_TERMS} hosting integrations credentials scan server environment`,
     ],
-  },
-  {
-    id: "git-fetch-interval",
-    title: msg("Git fetch interval"),
-    to: "/settings/maintenance",
-    targetId: "background-activity",
-    searchTerms: [
-      msg("automatic remote branch refresh background credentials security keys seconds off"),
-    ],
-    environmentOnly: true,
-    scope: "environment-defaults",
   },
   {
     id: "worktree-branch-naming",

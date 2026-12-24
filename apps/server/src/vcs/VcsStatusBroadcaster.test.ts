@@ -153,6 +153,12 @@ function makeTestGitManager(
   });
 }
 
+// Opt in only in tests exercising the upstream polling and automatic pull machinery.
+const pollingIntervalLayer = Layer.succeed(
+  VcsAutomaticFetchInterval.VcsAutomaticFetchInterval,
+  Effect.succeed(Duration.seconds(30)),
+);
+
 function layerTestFor(state: {
   currentLocalStatus: VcsStatusLocalResult;
   currentRemoteStatus: VcsStatusRemoteResult | null;
@@ -168,7 +174,7 @@ function layerTestFor(state: {
   digestReads?: Array<string | undefined>;
   remoteStatusError?: GitManagerError;
   backgroundWorkEnabled?: boolean;
-  automaticFetchInterval?: Effect.Effect<Duration.Duration>;
+  fetchIntervalLayer?: typeof VcsAutomaticFetchInterval.layer;
   beforeRemoteStatus?: Effect.Effect<void, GitManagerError>;
   beforeLocalStatus?: Effect.Effect<void>;
   branchRead?: () => Effect.Effect<string | null, GitCommandError>;
@@ -186,12 +192,7 @@ function layerTestFor(state: {
         : NodeServices.layer,
     ),
     Layer.provide(layerBackgroundPolicy(() => state.backgroundWorkEnabled !== false)),
-    Layer.provide(
-      Layer.succeed(
-        VcsAutomaticFetchInterval.VcsAutomaticFetchInterval,
-        state.automaticFetchInterval ?? Effect.succeed(Duration.seconds(30)),
-      ),
-    ),
+    Layer.provide(state.fetchIntervalLayer ?? pollingIntervalLayer),
     Layer.provide(
       Layer.succeed(
         GitWorkflowService.GitWorkflowService,
@@ -496,6 +497,66 @@ describe("VcsStatusBroadcaster", () => {
     }).pipe(Effect.provide(layerTestFor(state)));
   });
 
+  it.effect("reads once per project, stays idle, and still honors manual refresh", () => {
+    const state: Parameters<typeof layerTestFor>[0] = {
+      currentLocalStatus: baseLocalStatus,
+      currentRemoteStatus: baseRemoteStatus,
+      localStatusCalls: 0,
+      remoteStatusCalls: 0,
+      localInvalidationCalls: 0,
+      remoteInvalidationCalls: 0,
+      remoteStatusRefreshUpstreamValues: [],
+      fetchIntervalLayer: VcsAutomaticFetchInterval.layer,
+    };
+    return Effect.gen(function* () {
+      const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+      for (const cwd of ["/first", "/second"]) {
+        const loaded = yield* Deferred.make<void>();
+        yield* broadcaster.streamStatus({ cwd }).pipe(
+          Stream.runForEach((event) =>
+            event._tag === "remoteUpdated" ? Deferred.succeed(loaded, undefined) : Effect.void,
+          ),
+          Effect.forkScoped,
+        );
+        yield* Deferred.await(loaded);
+      }
+      const localCalls = state.localStatusCalls;
+      yield* TestClock.adjust("10 minutes");
+      assert.equal(state.localStatusCalls, localCalls);
+      assert.deepStrictEqual(state.remoteStatusRefreshUpstreamValues, [false, false]);
+      state.currentRemoteStatus = { ...baseRemoteStatus, aheadCount: 3 };
+      const refreshed = yield* broadcaster.refreshStatus("/first");
+      assert.equal(refreshed.aheadCount, 3);
+      assert.equal(state.remoteStatusCalls, 3);
+    }).pipe(Effect.provide(layerTestFor(state)), Effect.scoped);
+  });
+
+  it.effect("does not retry a failed initial read on a timer when polling is disabled", () => {
+    const state: Parameters<typeof layerTestFor>[0] = {
+      currentLocalStatus: baseLocalStatus,
+      currentRemoteStatus: baseRemoteStatus,
+      localStatusCalls: 0,
+      remoteStatusCalls: 0,
+      localInvalidationCalls: 0,
+      remoteInvalidationCalls: 0,
+      fetchIntervalLayer: VcsAutomaticFetchInterval.layer,
+      remoteStatusError: new GitManagerError({
+        operation: "VcsStatusBroadcaster.remoteStatus",
+        cwd: "/repo",
+        detail: "Unavailable",
+      }),
+    };
+    return Effect.gen(function* () {
+      const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+      const started = yield* Deferred.make<void>();
+      state.beforeRemoteStatus = Deferred.succeed(started, undefined).pipe(Effect.asVoid);
+      yield* broadcaster.streamStatus({ cwd: "/repo" }).pipe(Stream.runDrain, Effect.forkScoped);
+      yield* Deferred.await(started);
+      yield* TestClock.adjust("10 minutes");
+      assert.equal(state.remoteStatusCalls, 1);
+    }).pipe(Effect.provide(layerTestFor(state)), Effect.scoped);
+  });
+
   it.effect("keeps a watched cwd's snapshot until its last subscriber leaves", () => {
     const state = {
       currentLocalStatus: baseLocalStatus,
@@ -505,7 +566,7 @@ describe("VcsStatusBroadcaster", () => {
       localInvalidationCalls: 0,
       remoteInvalidationCalls: 0,
       backgroundWorkEnabled: false,
-      automaticFetchInterval: Effect.succeed(Duration.zero),
+      fetchIntervalLayer: VcsAutomaticFetchInterval.layer,
     };
 
     return Effect.gen(function* () {
@@ -822,6 +883,7 @@ describe("VcsStatusBroadcaster", () => {
         refName: "main",
       };
       const layerTest = VcsStatusBroadcaster.layer.pipe(
+        Layer.provide(pollingIntervalLayer),
         Layer.provideMerge(NodeServices.layer),
         Layer.provide(layerBackgroundPolicy(() => true)),
         Layer.provide(
@@ -1016,6 +1078,7 @@ describe("VcsStatusBroadcaster", () => {
       }).pipe(
         Effect.provide(
           VcsStatusBroadcaster.layer.pipe(
+            Layer.provide(pollingIntervalLayer),
             Layer.provideMerge(layerWorkflow),
             Layer.provide(layerBackgroundPolicy(() => true)),
             Layer.provide(

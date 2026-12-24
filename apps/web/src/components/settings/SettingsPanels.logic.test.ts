@@ -1,3 +1,5 @@
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
+import * as Duration from "effect/Duration";
 import { describe, expect, it } from "vite-plus/test";
 import {
   autoSettleDaysField,
@@ -5,7 +7,42 @@ import {
   commitAutoSettleDaysField,
   editAutoSettleDaysField,
   syncAutoSettleDaysField,
+  hasChangedBackgroundActivitySettings,
+  visibleBackgroundActivitySettings,
 } from "./SettingsPanels.logic";
+
+describe("background activity", () => {
+  it("ignores hidden Git intervals in both settings formats without hiding other overrides", () => {
+    const automaticGitFetchInterval = Duration.seconds(7);
+    const custom = {
+      ...DEFAULT_SERVER_SETTINGS,
+      backgroundActivity: {
+        schemaVersion: 1 as const,
+        profile: "custom" as const,
+        baseProfile: "balanced" as const,
+        overrides: { automaticGitFetchInterval },
+      },
+    };
+    for (const settings of [custom, { ...DEFAULT_SERVER_SETTINGS, automaticGitFetchInterval }]) {
+      expect(hasChangedBackgroundActivitySettings(settings)).toBe(false);
+      expect(visibleBackgroundActivitySettings(settings)).toEqual(
+        DEFAULT_SERVER_SETTINGS.backgroundActivity,
+      );
+    }
+    const providerHealthRefreshInterval = Duration.minutes(11);
+    const changed = {
+      ...custom,
+      backgroundActivity: {
+        ...custom.backgroundActivity,
+        overrides: { automaticGitFetchInterval, providerHealthRefreshInterval },
+      },
+    };
+    expect(hasChangedBackgroundActivitySettings(changed)).toBe(true);
+    expect(visibleBackgroundActivitySettings(changed).overrides).toEqual({
+      providerHealthRefreshInterval,
+    });
+  });
+});
 
 describe("auto-settle days field", () => {
   const type = (field: AutoSettleDaysField, ...drafts: string[]) =>

@@ -467,8 +467,8 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
             title={gt`Automatically pull`}
             description={
               isProjectScope
-                ? gt`Keeps this project's default branch current when the checkout has no local changes or commits.`
-                : gt`Keeps the default branch current when the checkout has no local changes or commits. Projects can override it.`
+                ? gt`Pulls this project's default branch once at server startup if there are no local changes or commits.`
+                : gt`Pulls the default branch once at server startup if there are no local changes or commits. Projects can override it.`
             }
             resetAction={
               settings.defaultAutoPull ? (

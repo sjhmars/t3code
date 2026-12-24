@@ -3579,7 +3579,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     cwd: string,
     knownHeadRef?: string,
   ) {
-    if (Duration.isZero(yield* automaticFetchInterval)) return undefined;
+    // An opted-in startup pull needs fresh refs even when status polling is disabled.
+    const awaitStatusFetch = yield* GitVcsDriver.AwaitStatusFetch;
+    if (!awaitStatusFetch && Duration.isZero(yield* automaticFetchInterval)) return undefined;
     const headRef =
       knownHeadRef ??
       (yield* runGitStdout(
@@ -3604,7 +3606,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       statusRemoteRefreshCache,
       new StatusRemoteRefreshCacheKey({ gitCommonDir, remoteName }),
     ).pipe(Effect.ignore);
-    if (!(yield* GitVcsDriver.AwaitStatusFetch)) return;
+    if (!awaitStatusFetch) return;
     // The cache returns after five seconds while the fetch keeps running.
     const pending = statusFetches.get(`${gitCommonDir}\0${remoteName}`);
     if (pending) yield* Fiber.await(pending.fiber);

@@ -1123,14 +1123,13 @@ export const make = Effect.gen(function* () {
       return nextDelay;
     });
 
-    if (!refreshImmediately) {
-      const configuredInterval = yield* automaticFetchInterval;
-      yield* Effect.sleep(
-        Duration.isZero(configuredInterval)
-          ? DEFAULT_AUTOMATIC_GIT_FETCH_INTERVAL
-          : configuredInterval,
-      );
+    const configuredInterval = yield* automaticFetchInterval;
+    if (Duration.isZero(configuredInterval)) {
+      // Read missing status once, without a fetch or a retry timer on failure.
+      if (refreshImmediately) yield* refreshRemoteStatusIfEnabled;
+      return;
     }
+    if (!refreshImmediately) yield* Effect.sleep(configuredInterval);
 
     pollerActivity.set(cwd, activity);
     // Each idle poll runs about ten fast Git processes; let the local trace file sample them.

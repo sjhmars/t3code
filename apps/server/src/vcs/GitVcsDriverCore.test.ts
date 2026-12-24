@@ -63,7 +63,11 @@ const decodeVcsListRefsResult = Schema.decodeUnknownSync(VcsListRefsResult);
 const layerServerConfig = ServerConfig.layerTest(process.cwd(), {
   prefix: "t3-git-vcs-driver-test-",
 });
+// Exercise upstream polling behavior explicitly, independent of the fork's disabled default.
 const layerTest = GitVcsDriver.layer.pipe(
+  Layer.provideMerge(
+    Layer.succeed(VcsAutomaticFetchInterval, Effect.succeed(Duration.seconds(30))),
+  ),
   Layer.provideMerge(layerServerConfig),
   Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
 );
@@ -1508,9 +1512,9 @@ describe("pullCurrentBranch", () => {
           },
         });
         yield* Effect.gen(function* () {
-          for (const blocker of blockers) {
-            yield* driver.statusDetailsRemote(blocker).pipe(Effect.forkChild);
-          }
+          const blockingReads = yield* Effect.forEach(blockers, (blocker) =>
+            driver.statusDetailsRemote(blocker).pipe(Effect.forkChild),
+          );
           yield* Deferred.await(blockersStarted);
           const status = yield* driver
             .statusDetailsRemote(cwd)
@@ -1523,6 +1527,9 @@ describe("pullCurrentBranch", () => {
           assert.isTrue(waiterSucceeded);
           assert.equal(refreshed.behindCount, 0);
           assert.equal(targetFetches, 0);
+          // Git keeps its working directory open on Windows until the fetch exits.
+          yield* Deferred.succeed(release, undefined);
+          yield* Fiber.joinAll(blockingReads);
         }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)));
       }),
     ).pipe(Effect.provide(layerTest)),
@@ -2113,6 +2120,8 @@ it.effect("matches an ASCII query against accented and differently cased branche
     const cwd = yield* makeTmpDir();
     yield* initRepoWithCommit(cwd);
     yield* git(cwd, ["branch", "Feature/Cafe-menu"]);
+    // Pack the first ref so a case-insensitive filesystem can store both prefix spellings.
+    yield* git(cwd, ["pack-refs", "--all"]);
     yield* git(cwd, ["branch", "feature/café"]);
     yield* git(cwd, ["branch", "other"]);
     const driver = yield* GitVcsDriver.GitVcsDriver;
@@ -2784,6 +2793,13 @@ it.effect("does not fetch for status when the automatic fetch interval is zero",
 
       assert.equal(status.upstreamRef, `origin/${initialBranch}`);
       assert.deepStrictEqual(fetches, []);
+
+      yield* driver
+        .statusDetailsRemote(cwd)
+        .pipe(Effect.provideService(GitVcsDriver.AwaitStatusFetch, true));
+      assert.lengthOf(fetches, 1);
+      yield* driver.statusDetailsRemote(cwd);
+      assert.lengthOf(fetches, 1);
     }),
   ).pipe(Effect.provide(layerTest)),
 );
@@ -3198,7 +3214,10 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
               operation: "GitVcsDriver.test.sshRefusal",
               cwd,
               args: ["fetch", "origin"],
-              env: { LC_ALL: "C", GIT_SSH_COMMAND: fakeSsh },
+              env: {
+                LC_ALL: "C",
+                GIT_SSH_COMMAND: `"${fakeSsh.replaceAll(pathService.sep, "/")}"`,
+              },
             })
             .pipe(Effect.flip);
 
@@ -7153,7 +7172,9 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
       Effect.gen(function* () {
         const path = yield* Path.Path;
         // A root basename ending in whitespace catches a root lookup that trims Git's output.
-        const cwd = path.join(yield* makeTmpDir(), "repo ");
+        // Win32 strips a trailing ASCII space. A non-breaking space still detects trimEnd().
+        const platform = yield* HostProcess.Platform;
+        const cwd = path.join(yield* makeTmpDir(), platform === "win32" ? "repo\u00a0" : "repo ");
         yield* (yield* FileSystem.FileSystem).makeDirectory(cwd);
         yield* initRepoWithCommit(cwd);
         yield* writeTextFile(cwd, "nested/tracked.txt", "one\n");
@@ -8546,6 +8567,8 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
   });
 
   describe("worktree operations", () => {
+    const listedWorktreePath = (path: string) => path.replaceAll(NodePath.sep, "/");
+
     it.effect.each(["main", "linked"] as const)(
       "removes its worktree and branch when cancelled before the claim (%s)",
       (checkout) =>
@@ -8610,6 +8633,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
             newRefName: "t3/cancel",
           };
           const worktrees = git(cwd, ["worktree", "list", "--porcelain"]);
+          const listedPath = listedWorktreePath(worktreePath);
 
           const cancelled = yield* driver
             .createWorktree(input, {
@@ -8622,11 +8646,17 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
             .pipe(Effect.forkChild);
           yield* Deferred.await(hookStarted);
           yield* Effect.promise(() => connected.promise);
-          assert.include(yield* worktrees, worktreePath);
+          assert.include(yield* worktrees, listedPath);
+          // Killing the blocked checkout hook on Windows resets its loopback connection.
+          for (const socket of sockets) {
+            socket.once("error", (error: NodeJS.ErrnoException) => {
+              if (error.code !== "ECONNRESET") throw error;
+            });
+          }
           yield* Fiber.interrupt(cancelled);
 
           assert.equal(claims, 0);
-          assert.notInclude(yield* worktrees, worktreePath);
+          assert.notInclude(yield* worktrees, listedPath);
           assert.equal(yield* git(cwd, ["branch", "--list", "t3/cancel"]), "");
           assert.isFalse(yield* fs.exists(worktreePath));
 
@@ -8640,7 +8670,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
             .pipe(Effect.forkChild);
           yield* Deferred.await(claimed);
           yield* Fiber.interrupt(retry);
-          assert.include(yield* worktrees, worktreePath);
+          assert.include(yield* worktrees, listedPath);
           assert.notInclude(yield* worktrees, "locked");
           assert.equal(yield* git(worktreePath, ["branch", "--show-current"]), "t3/cancel");
         }),
@@ -9715,7 +9745,10 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         yield* driver.removeWorktree({ cwd: worktreePath, path: worktreePath, force: true });
 
         assert.isFalse(NodeFS.existsSync(worktreePath));
-        assert.notInclude(yield* git(cwd, ["worktree", "list", "--porcelain"]), worktreePath);
+        assert.notInclude(
+          yield* git(cwd, ["worktree", "list", "--porcelain"]),
+          listedWorktreePath(worktreePath),
+        );
       }),
     );
 
@@ -9741,7 +9774,10 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
 
         assert.isTrue(Result.isFailure(result));
         assert.isTrue(NodeFS.existsSync(pathService.join(worktreePath, ".git")));
-        assert.include(yield* git(cwd, ["worktree", "list", "--porcelain"]), worktreePath);
+        assert.include(
+          yield* git(cwd, ["worktree", "list", "--porcelain"]),
+          listedWorktreePath(worktreePath),
+        );
       }),
     );
 

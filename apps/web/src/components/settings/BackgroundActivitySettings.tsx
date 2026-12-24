@@ -9,11 +9,7 @@ import {
 import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
 import * as Duration from "effect/Duration";
 import * as Equal from "effect/Equal";
-import {
-  useScopedSettings,
-  useScopedSettingsMixed,
-  useUpdateScopedSettings,
-} from "./useScopedSettings";
+import { useScopedSettings, useUpdateScopedSettings } from "./useScopedSettings";
 import { useSettingsScope } from "./SettingsScopeContext";
 import { Button } from "../ui/button";
 import {
@@ -32,10 +28,10 @@ import {
   backgroundActivitySharedPolicySettings,
   durationToSeconds,
   PROVIDER_HEALTH_INTERVAL_STEP_SECONDS,
-  resolveBackgroundActivityProfileOption,
+  visibleBackgroundActivitySettings,
 } from "./SettingsPanels.logic";
 import { IntervalSecondsField } from "./IntervalSecondsField";
-import { PolicyTooltip, SettingResetButton, SettingsRow } from "./settingsLayout";
+import { SettingResetButton, SettingsRow } from "./settingsLayout";
 import { useSearchableSetting } from "./settingsSearch";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
@@ -102,7 +98,6 @@ function BackgroundActivityAdvancedDialog({
   readonly onOpenChange: (open: boolean) => void;
   readonly finalFocus: () => HTMLElement | null;
 }) {
-  const searchableSetting = useSearchableSetting();
   const gt = useGT();
   const m = useMessages();
   const canWriteSettings = useScopedSettingsWriteAllowed();
@@ -110,9 +105,6 @@ function BackgroundActivityAdvancedDialog({
   const updateSettings = useUpdateScopedSettings();
   const resolvedBackgroundActivity = resolveServerBackgroundActivitySettings(settings);
   const activeProfile = resolvedBackgroundActivity.profile;
-  const automaticGitFetchIntervalSeconds = durationToSeconds(
-    resolvedBackgroundActivity.automaticGitFetchInterval,
-  );
   const providerHealthRefreshIntervalSeconds = durationToSeconds(
     resolvedBackgroundActivity.providerHealthRefreshInterval,
   );
@@ -181,42 +173,6 @@ function BackgroundActivityAdvancedDialog({
                   </SelectItem>
                 </SelectPopup>
               </Select>
-            </div>
-
-            <div className="flex flex-col gap-3 border-b px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
-              <div className="min-w-0 space-y-1">
-                <div className="text-sm font-medium">
-                  {searchableSetting("git-fetch-interval").title}
-                </div>
-                <p className="text-xs leading-relaxed text-muted-foreground">
-                  <T>Refresh remote branch status in the background.</T>
-                </p>
-              </div>
-              <div className="flex shrink-0 items-center gap-2">
-                <IntervalSecondsField
-                  labels={{
-                    decrease: gt`Decrease Git fetch interval`,
-                    input: gt`Git fetch interval in seconds`,
-                    increase: gt`Increase Git fetch interval`,
-                  }}
-                  value={automaticGitFetchIntervalSeconds}
-                  min={0}
-                  step={5}
-                  onCommit={(seconds, options) =>
-                    updateSettings(
-                      backgroundActivityOverrideSettings(
-                        settings.backgroundActivity,
-                        resolvedBackgroundActivity,
-                        { automaticGitFetchInterval: Duration.seconds(seconds) },
-                      ),
-                      options,
-                    )
-                  }
-                />
-                <span className="text-xs text-muted-foreground">
-                  {gt`${plural({ count: automaticGitFetchIntervalSeconds }, { one: "second", other: "seconds" })}`}
-                </span>
-              </div>
             </div>
 
             <div className="flex flex-col gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
@@ -380,22 +336,25 @@ export function BackgroundActivitySettingsRow() {
   const m = useMessages();
   const settings = useScopedSettings();
   const updateSettings = useUpdateScopedSettings();
-  const { scope, environment } = useSettingsScope();
+  const { scope, environment, targets } = useSettingsScope();
   const environmentId = environment?.environmentId ?? null;
   const isEnvironmentScope = scope.environmentIds.length === 1 && environmentId !== null;
   const [backgroundActivityDialogOpen, setBackgroundActivityDialogOpen] = useState(false);
   const profileTriggerRef = useRef<HTMLButtonElement>(null);
   const configureButtonRef = useRef<HTMLButtonElement>(null);
-  const mixedBackgroundActivity = useScopedSettingsMixed(["backgroundActivity"]);
-  const resolvedBackgroundActivity = resolveServerBackgroundActivitySettings(settings);
-  const activeBackgroundActivityProfile = resolvedBackgroundActivity.profile;
-  const backgroundActivityProfileOption = resolveBackgroundActivityProfileOption(settings);
+  const visible = visibleBackgroundActivitySettings(settings);
+  const mixedBackgroundActivity = targets.some(
+    (target) => !Equal.equals(visible, visibleBackgroundActivitySettings(target.settings)),
+  );
+  const activeBackgroundActivityProfile = resolveServerBackgroundActivitySettings(settings).profile;
+  const backgroundActivityProfileOption =
+    visible.profile === "custom" ? "advanced" : visible.profile;
   const backgroundActivityDescription =
     backgroundActivityProfileOption === "advanced"
       ? gt`Uses custom intervals. Shared policy: ${{ profile: m(BACKGROUND_ACTIVITY_PROFILE_LABELS[activeBackgroundActivityProfile]) }}.`
-      : m(BACKGROUND_ACTIVITY_PROFILE_DESCRIPTIONS[resolvedBackgroundActivity.profile]);
+      : m(BACKGROUND_ACTIVITY_PROFILE_DESCRIPTIONS[activeBackgroundActivityProfile]);
   const canResetBackgroundActivity = !Equal.equals(
-    settings.backgroundActivity,
+    visible,
     DEFAULT_UNIFIED_SETTINGS.backgroundActivity,
   );
 
@@ -403,15 +362,9 @@ export function BackgroundActivitySettingsRow() {
     <SettingsRow
       serverScoped
       settingKeys={["backgroundActivity"]}
+      mixed={mixedBackgroundActivity}
       id={searchableSetting("background-activity").id}
-      title={
-        <span className="inline-flex items-center gap-1.5">
-          {searchableSetting("background-activity").title}
-          <PolicyTooltip>
-            {gt`This shared policy gates background work such as Git refreshes and provider health probes after their individual intervals elapse.`}
-          </PolicyTooltip>
-        </span>
-      }
+      title={searchableSetting("background-activity").title}
       description={backgroundActivityDescription}
       resetAction={
         canResetBackgroundActivity ? (

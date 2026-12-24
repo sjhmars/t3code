@@ -107,6 +107,13 @@ describe("searchSettings", () => {
     ).toEqual(["network-access", "connections-environment"]);
   });
 
+  it("omits Git polling from search but keeps provider health controls", () => {
+    const ids = (query: string) => searchSettings(query).map((item) => item.id);
+    expect(ids("git fetch")).not.toContain("background-activity");
+    expect(ids("git fetch interval")).not.toContain("git-fetch-interval");
+    expect(ids("provider health")).toContain("provider-health-check-interval");
+  });
+
   it("hides settings whose controls are unavailable", () => {
     const available = filterAvailableSettingsSearchItems({
       hasCloudPublicConfig: false,
@@ -119,7 +126,6 @@ describe("searchSettings", () => {
 
     const gatedIds = new Set<string>([
       "follow-change-request-templates",
-      "git-fetch-interval",
       "network-access",
       "publish-agent-activity",
       "provider-health-check-interval",
