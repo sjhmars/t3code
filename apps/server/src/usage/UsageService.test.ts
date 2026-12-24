@@ -66,6 +66,11 @@ import { SCAN_CACHE_FILE_NAME } from "./usageScanCache.ts";
 const encodeUnknownJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 const encodeUnknownJsonString = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const decodeUnknownJsonString = Schema.decodeSync(Schema.fromJsonString(Schema.Unknown));
+const decodeSummaryKeys = Schema.decodeEffect(
+  Schema.fromJsonString(
+    Schema.Struct({ entries: Schema.Array(Schema.Struct({ key: Schema.String })) }),
+  ),
+);
 
 function claudeLine(
   id: number,
@@ -3552,7 +3557,12 @@ describe("UsageService", () => {
           assert.notInclude(persistedText, cursorSecret);
           assert.notInclude(persistedText, mcpSecret);
           assert.notInclude(persistedText, "--no-mcp");
-          assert.include(persistedText, piSessionDir);
+          // Cache keys are themselves JSON. Compare the encoded path inside a decoded key
+          // so Windows path separators are checked at the correct escaping level.
+          const { entries } = yield* decodeSummaryKeys(persistedText);
+          assert.isTrue(
+            entries.some(({ key }) => key.includes(encodeUnknownJsonString(piSessionDir))),
+          );
           assert.include(persistedText, "sha256:");
 
           // Restart serves provisional directly from usage-summary-cache-v1.json with refreshing: true.

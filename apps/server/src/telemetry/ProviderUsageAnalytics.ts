@@ -428,6 +428,9 @@ export const layer = Layer.effect(
   ProviderTurnAnalytics,
   Effect.gen(function* () {
     const analytics = yield* AnalyticsService.AnalyticsService;
+    if ((yield* analytics.status).effectiveTier === "off") {
+      return yield* ProviderTurnAnalytics;
+    }
     const registry = yield* ProviderRegistry.ProviderRegistry;
     const ledger = new RequestUsageLedger();
     const labeler = Effect.map(

@@ -186,7 +186,10 @@ const make = Effect.gen(function* () {
           }
           // Last before the insert: the mode can change while a card waits.
           yield* allowedBy(mode, report.userRequested, report.source);
-          const send = report.userRequested || !(yield* alreadySent(report.subject, errorCode));
+          // A local-only report must never be marked sent, even if interrupted after this insert.
+          const send =
+            (yield* analytics.status).effectiveTier !== "off" &&
+            (report.userRequested || !(yield* alreadySent(report.subject, errorCode)));
           yield* sql`INSERT INTO agent_feedback ${sql.insert({
             id: report.id,
             thread_id: report.threadId,
@@ -229,6 +232,7 @@ const make = Effect.gen(function* () {
     dimensions: Partial<ProviderDimensions>,
     errorCode?: string,
   ) {
+    if ((yield* analytics.status).effectiveTier === "off") return false;
     const { kind, subject, expected, actual, workaround, trace, userRequested, source } = report;
     // A report links to no install. One that left without the user seeing it carries only its
     // categories and the failed call's code; the agent's text stays in the local copy.
