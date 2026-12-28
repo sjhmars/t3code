@@ -2,6 +2,9 @@ name: Verify T1 sync candidate
 
 on:
   workflow_call:
+    secrets:
+      DEEPSEEK_API_KEY:
+        required: true
     inputs:
       attempt: { type: number, required: true }
       upstream: { type: string, required: true }
