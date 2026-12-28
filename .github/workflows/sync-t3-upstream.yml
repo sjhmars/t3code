@@ -4,62 +4,152 @@ on:
   schedule:
     - cron: "17 19 * * *" # 03:17 Asia/Shanghai
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "Mode (capped by T1_SYNC_MODE)"
+        type: choice
+        default: dry-run
+        options: [dry-run, review, auto]
+      allow_dry_ai:
+        description: "Allow DeepSeek calls in this dry run"
+        type: boolean
+        default: false
+      probe:
+        description: "Only test DeepSeek using synthetic text (requires dry-run + allow_dry_ai)"
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: sync-t3-upstream
   cancel-in-progress: false
 
+env:
+  CONFIGURED_MODE: ${{ vars.T1_SYNC_MODE }}
+  REQUESTED_MODE: ${{ github.event.inputs.mode }}
+  AI_ENABLED: ${{ vars.T1_SYNC_AI_ENABLED }}
+  ALLOW_DRY_AI: ${{ github.event.inputs.allow_dry_ai }}
+  PROBE: ${{ github.event.inputs.probe }}
+
 jobs:
-  sync:
+  plan:
     if: github.repository == 'sjhmars/t3code' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+      upstream: ${{ steps.plan.outputs.upstream }}
+      questions: ${{ steps.plan.outputs.questions }}
     steps:
-      - name: Check out the fork
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          ref: main
+          ref: ${{ github.sha }}
           fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: "26.15.1"
+          package-manager-cache: false
+      - name: Test sync policy offline
+        run: node --test .github/scripts/t1-sync/sync.test.mjs
+      - id: plan
+        run: node .github/scripts/t1-sync/sync.mjs plan
 
-      - name: Sync upstream changes except GitHub workflows
+  ai:
+    needs: plan
+    if: needs.plan.outputs.questions != ''
+    environment: t1-sync-ai
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    outputs:
+      answers: ${{ steps.ai.outputs.answers }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: "26.15.1"
+          package-manager-cache: false
+      - id: ai
+        env:
+          QUESTIONS: ${{ needs.plan.outputs.questions }}
+          MODEL: ${{ vars.T1_SYNC_MODEL }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+        run: node .github/scripts/t1-sync/sync.mjs ai
+
+  verify:
+    needs: [plan, ai]
+    if: >-
+      ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.upstream != '' &&
+      (needs.ai.result == 'success' || needs.ai.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      tree: ${{ steps.build.outputs.tree }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: "26.15.1"
+          package-manager-cache: false
+      - uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1.15.0
+        with:
+          node-version-file: package.json
+          cache: false
+          run-install: false
+      - id: build
+        name: Rebuild pinned candidate on an isolated read-only job
+        env:
+          UPSTREAM: ${{ needs.plan.outputs.upstream }}
+          ANSWERS: ${{ needs.ai.outputs.answers }}
+        run: node .github/scripts/t1-sync/sync.mjs verify
+      - run: vp install --frozen-lockfile
+      - name: Verify T1 features and changed packages
         shell: bash
         run: |
           set -euo pipefail
-          marker=.github/t3-upstream-revision
-          base=$(git show "HEAD:$marker")
-          [[ "$base" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid upstream revision"; exit 1; }
-          git fetch --no-tags https://github.com/pingdotgg/t3code.git refs/heads/main
-          upstream=$(git rev-parse FETCH_HEAD)
-          if [[ "$upstream" == "$base" ]]; then
-            echo "Already up to date." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          if ! git merge-base --is-ancestor "$base" "$upstream"; then
-            echo "::error::Upstream history changed. Review the recorded revision before syncing."
-            exit 1
-          fi
+          mapfile -t tests < <(node -p "require('./.github/scripts/t1-sync/t1-protection.json').tests.join('\n')")
+          test "${#tests[@]}" -gt 0
+          vp test run "${tests[@]}" --reporter=json --outputFile="$RUNNER_TEMP/results.json"
+          node .github/scripts/t1-sync/sync.mjs check-tests "$RUNNER_TEMP/results.json"
+          vp run i18n:check
+          vp run check:changed "$GITHUB_SHA" --compact
 
-          # Apply only the upstream delta. A merge parent would bring in workflow history.
-          # Treat renames across the exclusion boundary as independent additions/deletions.
-          if ! git diff --binary --full-index --no-renames --no-ext-diff --no-textconv \
-            "$base" "$upstream" -- . ':(exclude).github/workflows' ":(exclude)$marker" |
-            git apply --cached --3way --allow-empty --whitespace=nowarn; then
-            echo "::error::Cannot apply the upstream changes cleanly. Nothing was pushed."
-            git diff --cached --name-only --diff-filter=U
-            exit 1
-          fi
-          printf '%s\n' "$upstream" > "$marker"
-          git add -- "$marker"
-          if ! git diff --cached --quiet HEAD -- .github/workflows; then
-            echo "::error::Refusing to modify fork workflows."
-            exit 1
-          fi
-
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -m "chore: sync pingdotgg/t3code at ${upstream:0:12} without workflows"
-          git push origin HEAD:refs/heads/main
-          echo "Synced pingdotgg/t3code@$upstream without workflows." >> "$GITHUB_STEP_SUMMARY"
+  publish:
+    needs: [plan, ai, verify]
+    if: >-
+      ${{ !cancelled() && needs.plan.result == 'success' && needs.verify.result == 'success' &&
+      needs.verify.outputs.tree != '' &&
+      (needs.plan.outputs.mode == 'auto' || needs.plan.outputs.mode == 'review') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: "26.15.1"
+          package-manager-cache: false
+      # Do not check out or execute the candidate in the write-capable job.
+      - name: Recompute the tested tree and publish within policy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM: ${{ needs.plan.outputs.upstream }}
+          ANSWERS: ${{ needs.ai.outputs.answers }}
+          TESTED_TREE: ${{ needs.verify.outputs.tree }}
+        run: node .github/scripts/t1-sync/sync.mjs publish
