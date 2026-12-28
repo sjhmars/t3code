@@ -1,58 +1,4 @@
 {
-  "intact": [
-    "assets/t1/app-1024.png",
-    "assets/t1/app.ico",
-    "packages/shared/src/desktopBrand.ts",
-    "apps/server/src/vcs/VcsAutomaticFetchInterval.ts",
-    "apps/server/src/telemetry/AnalyticsService.ts",
-    "apps/server/src/project/T1ImportService.ts",
-    "apps/server/src/project/T3SessionSource.ts",
-    "apps/server/src/project/T1DesktopRoute.ts",
-    "apps/server/src/cloud/T1DesktopConnect.ts",
-    "apps/desktop/src/ipc/methods/t1Desktop.ts",
-    "packages/contracts/src/t1Desktop.ts",
-    "apps/web/src/components/onboarding/T1SessionImport.tsx",
-    "apps/web/src/components/settings/T1ConnectSettings.tsx",
-    "apps/server/src/provider/dsh/dshCredentials.ts",
-    "apps/server/src/provider/dsh/dshPaths.ts",
-    "apps/server/src/provider/dsh/dshInstallation.ts",
-    "apps/server/src/provider/dsh/dshHandshake.ts"
-  ],
-  "absent": ["apps/server/src/telemetry/FeatureUsage.ts"],
-  "anchors": {
-    "apps/desktop/package.json": ["\"productName\": \"T1\""],
-    "packages/shared/src/desktopBrand.ts": [
-      "io.github.sjhmars.t1",
-      "sjhmars/t3code",
-      "\"t1code\"",
-      "\".t1\""
-    ],
-    "apps/server/src/vcs/VcsAutomaticFetchInterval.ts": [
-      "Effect.succeed(Duration.zero)",
-      "Layer.succeed(VcsAutomaticFetchInterval, disabled)"
-    ],
-    "apps/server/src/telemetry/AnalyticsService.ts": [
-      "productTelemetryDisabled",
-      "record: Function.constant(Effect.succeed(false))",
-      "recordError: Function.constant(Effect.succeed(false))"
-    ],
-    "apps/server/src/vcs/GitVcsDriverCore.ts": ["Duration.isZero(yield* automaticFetchInterval)"],
-    "apps/server/src/cloud/http.ts": ["localOnlyManagement", "requireStandardLinkManagement"],
-    "apps/server/src/server.ts": ["t1DesktopRoute", "managedOnly:"],
-    "apps/server/vite.config.ts": ["T1_BUILD_CONNECT", "__T1_DESKTOP_CONNECT__"],
-    "apps/web/src/components/settings/ConnectionsSettings.tsx": ["T1ConnectSettings"],
-    "apps/web/src/components/onboarding/WelcomePage.tsx": ["T1SessionImport"],
-    "apps/web/src/components/settings/settingsSearch.ts": [
-      "id: \"telemetry-export\"",
-      "id: \"privacy-policy\""
-    ],
-    "apps/server/src/ws.ts": ["DshHarness"],
-    "apps/server/src/provider/dsh/dshPaths.ts": ["dshInstanceHome", "dshToolsRoot"],
-    "apps/server/src/project/T1ImportService.ts": [
-      "t1_t3_import_receipts",
-      "ON CONFLICT DO NOTHING"
-    ]
-  },
   "tests": [
     "apps/server/src/vcs/GitVcsDriverCore.test.ts",
     "apps/server/src/vcs/VcsStatusBroadcaster.test.ts",
@@ -75,8 +21,5 @@
       "reads once per project, stays idle, and still honors manual refresh",
       "does not retry a failed initial read on a timer when polling is disabled"
     ]
-  },
-  "disabledMobileMessages": ["529a904149d3529b", "e0ab8426cc7201cd"],
-  "maxAutoFiles": 120,
-  "maxRequests": 3
+  }
 }

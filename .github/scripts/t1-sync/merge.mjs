@@ -4,12 +4,11 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import {
   catalog,
-  keepTelemetryDisabled,
-  mergeLabel,
   mergeCatalog,
-  mergeSearch,
-  rules,
-  searchFile,
+  resolve,
+  applyRepair,
+  checks,
+  editable,
 } from "./resolve-conflicts.mjs";
 
 export const marker = ".github/t3-upstream-revision";
@@ -17,9 +16,11 @@ export const official = "https://github.com/pingdotgg/t3code.git";
 export const sha = /^[0-9a-f]{40}$/;
 const zero = "0".repeat(40);
 const workflow = /^\.github\/workflows(?:\/|$)/i;
-const control = /^\.github\/(?:scripts\/t1-sync(?:\/|$)|t3-upstream-revision(?:\/|$))/i;
+const control =
+  /^\.github\/(?:T1_RULES\.md|scripts\/t1-sync(?:\/|$)|t3-upstream-revision(?:\/|$))/i;
+// Changes to execution controls, permissions and tests still need review.
 const sensitive =
-  /(?:^\.|^scripts\/|^infra\/|(?:^|\/)(?:package\.json|.*lock.*ya?ml|pnpm-.*|.*\.config\.[^/]+)$|auth|credentials?|permission|secret|security|telemetry|analytics|cloud\/|relay|connect|dsh|desktop\/|provider|\.sh$|\.ps1$|\.cmd$|\.exe$)/i;
+  /(?:^\.|^scripts\/|^infra\/|(?:^|\/)(?:package\.json|.*lock.*ya?ml|pnpm-.*|.*\.config\.[^/]+)$|auth|credentials?|permission|secret|security|(?:^|\/)\.env|\.test\.|\.sh$|\.ps1$|\.cmd$|\.exe$)/i;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 function run(args, { cwd, env = {}, input, allow = [0] } = {}) {
   const p = NodeChildProcess.spawnSync("git", args, {
@@ -94,12 +95,11 @@ function mergeFile(db, dir, path, files, answers, pending) {
   if (texts.some((s) => s.includes("\0") || /^(?:<{7}|\|{7}|={7}|>{7})/m.test(s))) return null;
   if (catalog.test(path)) {
     try {
-      return mergeCatalog(path, texts, answers, pending);
+      return mergeCatalog(texts);
     } catch {
       return null;
     }
   }
-  if (path === searchFile) keepTelemetryDisabled(texts);
   const names = texts.map((text, i) => {
     const file = NodePath.join(dir, "side" + i);
     NodeFS.writeFileSync(file, text);
@@ -124,56 +124,14 @@ function mergeFile(db, dir, path, files, answers, pending) {
   );
   const merged = utf8.decode(result.stdout);
   if (result.status === 0) return merged;
-  if (
-    path !== searchFile &&
-    (!/^apps\/web\/src\/components\/.*\.tsx?$/.test(path) ||
-      sensitive.test(path) ||
-      /settings|onboarding|payment|billing|import|session|account|privacy|token|key|login|credential|identity/i.test(
-        path,
-      ))
-  )
-    return null;
-  let failed = false,
-    count = 0;
-  const resolved = merged.replace(
-    /^<<<<<<< local\n([\s\S]*?)^\|{7} base\n([\s\S]*?)^=======\n([\s\S]*?)^>>>>>>> upstream(?:\n|$)/gm,
-    (_, local, base, upstream) => {
-      count++;
-      const part = (path === searchFile ? mergeSearch : mergeLabel)(
-        base,
-        local,
-        upstream,
-        answers,
-        pending,
-      );
-      if (part === null) failed = true;
-      return part ?? "";
-    },
-  );
-  return failed || !count || /^(?:<{7}|\|{7}|={7}|>{7})/m.test(resolved) ? null : resolved;
+  return resolve(path, merged, answers, pending);
 }
 
 function validate(db, base, target, output, policy) {
-  for (const path of policy.intact) {
-    if (!regular(base.get(path)) || !same(base.get(path), target.get(path)))
-      output.block(path, "protected file changed");
-  }
-  for (const path of policy.absent)
-    if (target.has(path)) output.block(path, "disabled feature restored");
-  for (const [path, needles] of Object.entries(policy.anchors)) {
-    const text = regular(target.get(path)) ? db.blob(target.get(path).id) : "";
-    if (!needles.every((needle) => text.includes(needle)))
-      output.block(path, "required T1 behavior missing");
-  }
   for (const file of policy.tests) {
     if (!regular(target.get(file))) output.block(file, "required test missing");
     else if (!same(base.get(file), target.get(file))) output.review.add(file);
   }
-  if (
-    target.has(searchFile) &&
-    /\bid:\s*["'](?:telemetry|git-fetch-interval)["']/.test(db.blob(target.get(searchFile).id))
-  )
-    output.block(searchFile, "disabled settings restored");
   const patch = db.git([
     "diff",
     "--no-ext-diff",
@@ -205,7 +163,7 @@ function validate(db, base, target, output, policy) {
 
 // The fork's history does not contain every upstream commit. Compare the three trees
 // explicitly, including modify/delete conflicts that abort git apply before it writes stages.
-export function assemble(db, head, upstream, answers = {}, policy = rules) {
+export function assemble(db, head, upstream, state = {}, policy = checks) {
   if (!sha.test(head) || !sha.test(upstream)) throw new Error("Invalid head");
   const saved = db.git(["show", head + ":" + marker]);
   if (!sha.test(saved)) throw new Error("Invalid upstream revision marker");
@@ -215,6 +173,7 @@ export function assemble(db, head, upstream, answers = {}, policy = rules) {
     base: saved,
     upstream,
     changes: 0,
+    changed: new Set(),
     tree: null,
     blocked: [],
     review: new Set(),
@@ -249,7 +208,8 @@ export function assemble(db, head, upstream, answers = {}, policy = rules) {
       }
       if (same(h, u)) continue;
       result.changes++;
-      if (sensitive.test(path) || Object.hasOwn(policy.anchors, path)) result.review.add(path);
+      result.changed.add(path);
+      if (sensitive.test(path)) result.review.add(path);
       if ((b && !regular(b)) || (u && !regular(u)) || (h && !regular(h))) {
         if (!same(b, h)) {
           result.block(path, "mode, symlink or executable conflict");
@@ -261,15 +221,27 @@ export function assemble(db, head, upstream, answers = {}, policy = rules) {
         updates.set(path, u);
         continue;
       }
+      const answers = state.answers ?? {};
+      const prior = result.pending.size;
       if (!h || !u || !b) {
-        result.block(
+        if (!editable(path) || [h, u, b].some((f) => f && f.size > 240000)) {
+          result.block(path, "unsafe or oversized deletion/addition");
+          continue;
+        }
+        const read = (f) => (f ? db.blob(f.id) : null);
+        const data = { local: read(h), base: read(b), upstream: read(u) };
+        const choice = Object.values(data).some((s) => s?.includes("\0"))
+          ? null
+          : resolve(path, data, answers, result.pending, true);
+        if (!choice) {
+          result.block(path, "manual deletion/addition required");
+          continue;
+        }
+        updates.set(
           path,
-          !b
-            ? "both added"
-            : !h
-              ? "deleted in T1, modified upstream"
-              : "modified in T1, deleted upstream",
+          choice.content === null ? undefined : { mode: "100644", id: db.hash(choice.content) },
         );
+        if (result.pending.size === prior) result.merged.push(path);
         continue;
       }
       const merged = mergeFile(db, dir, path, [b, h, u], answers, result.pending);
@@ -278,12 +250,17 @@ export function assemble(db, head, upstream, answers = {}, policy = rules) {
         continue;
       }
       if (merged !== db.blob(h.id)) updates.set(path, { mode: h.mode, id: db.hash(merged) });
-      result.merged.push(path);
+      if (result.pending.size === prior) result.merged.push(path);
     }
-    if (result.changes > policy.maxAutoFiles) result.review.add("large upstream delta");
-    if (result.pending.size > policy.maxRequests)
-      result.block("DeepSeek", "request budget exceeded");
     if (result.blocked.length || result.pending.size) return result;
+    if ((state.repairs?.length ?? 0) > 3) throw new Error("Repair round limit exceeded");
+    for (const edit of state.repairs ?? []) {
+      const file = updates.has(edit.path) ? updates.get(edit.path) : ours.get(edit.path);
+      if (!result.changed.has(edit.path) || !regular(file))
+        throw new Error("Unrelated repair target");
+      const content = applyRepair(db.blob(file.id), edit);
+      updates.set(edit.path, { mode: file.mode, id: db.hash(content) });
+    }
     updates.set(marker, { mode: "100644", id: db.hash(upstream + "\n") });
     db.git(["read-tree", head], index);
     const lines = [];

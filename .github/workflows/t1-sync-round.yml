@@ -1,0 +1,123 @@
+name: Verify T1 sync candidate
+
+on:
+  workflow_call:
+    inputs:
+      attempt: { type: number, required: true }
+      upstream: { type: string, required: true }
+      solve: { type: boolean, required: true }
+      retry: { type: boolean, required: true }
+      state: { type: string, default: "" }
+      diagnostic: { type: string, default: "" }
+    outputs:
+      state:
+        value: ${{ jobs.ai.outputs.state }}
+      diagnostic:
+        value: ${{ jobs.verify.outputs.diagnostic }}
+      tree:
+        value: ${{ jobs.verify.outputs.tree }}
+
+permissions:
+  contents: read
+
+env:
+  CONFIGURED_MODE: ${{ vars.T1_SYNC_MODE }}
+  REQUESTED_MODE: ${{ github.event.inputs.mode }}
+  AI_ENABLED: ${{ vars.T1_SYNC_AI_ENABLED }}
+  ALLOW_DRY_AI: ${{ github.event.inputs.allow_dry_ai }}
+  PROBE: ${{ github.event.inputs.probe }}
+  UPSTREAM: ${{ inputs.upstream }}
+
+jobs:
+  ai:
+    if: inputs.solve && github.repository == 'sjhmars/t3code' && github.ref == 'refs/heads/main'
+    environment: t1-sync-ai
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    outputs:
+      state: ${{ steps.solve.outputs.state }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: "26.15.1"
+          package-manager-cache: false
+      - id: solve
+        name: Resolve conflicts or repair a failed candidate
+        env:
+          MODEL: ${{ vars.T1_SYNC_MODEL }}
+          BUDGET: ${{ vars.T1_SYNC_BUDGET_CNY }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          STATE: ${{ inputs.state }}
+          DIAGNOSTIC: ${{ inputs.diagnostic }}
+        run: node .github/scripts/t1-sync/sync.mjs ai
+
+  verify:
+    needs: ai
+    if: >-
+      ${{ !cancelled() && inputs.upstream != 'probe' &&
+      ((!inputs.solve && needs.ai.result == 'skipped') ||
+      (needs.ai.result == 'success' && needs.ai.outputs.state != '')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      tree: ${{ steps.passed.outputs.tree }}
+      diagnostic: ${{ steps.retry.outputs.diagnostic }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: "26.15.1"
+          package-manager-cache: false
+      - uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1.15.0
+        with:
+          node-version-file: package.json
+          cache: false
+          run-install: false
+      - id: build
+        env:
+          STATE: ${{ needs.ai.outputs.state }}
+        run: |
+          node .github/scripts/t1-sync/sync.mjs verify
+          git diff --binary "$GITHUB_SHA" HEAD > "$RUNNER_TEMP/candidate.patch"
+      - run: vp install --frozen-lockfile
+      - id: test
+        name: Build desktop and verify T1 features and changed packages
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec > >(tee "$RUNNER_TEMP/check.log") 2>&1
+          vp run build:desktop
+          mapfile -t tests < <(node -p "require('./.github/scripts/t1-sync/t1-protection.json').tests.join('\n')")
+          test "${#tests[@]}" -gt 0
+          vp test run "${tests[@]}" --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/results.json"
+          node .github/scripts/t1-sync/sync.mjs check-tests "$RUNNER_TEMP/results.json"
+          vp run i18n:check
+          vp run check:changed "$GITHUB_SHA" --compact
+      - id: passed
+        if: steps.test.outcome == 'success'
+        env:
+          TREE: ${{ steps.build.outputs.tree }}
+        run: echo "tree=$TREE" >> "$GITHUB_OUTPUT"
+      - name: Keep candidate for manual investigation
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && (failure() || steps.test.outcome == 'failure') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: t1-candidate-${{ github.run_attempt }}-${{ inputs.attempt }}
+          path: ${{ runner.temp }}/candidate.patch
+          retention-days: 5
+      - id: retry
+        if: steps.test.outcome == 'failure' && inputs.retry
+        run: node .github/scripts/t1-sync/sync.mjs diagnose "$RUNNER_TEMP/check.log"
+      - name: Fail without publishing an unverified candidate
+        if: steps.test.outcome == 'failure' && steps.retry.outputs.diagnostic == ''
+        run: exit 1

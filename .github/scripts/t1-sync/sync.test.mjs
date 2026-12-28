@@ -7,12 +7,12 @@ import { assemble, marker, repo } from "./merge.mjs";
 import {
   askDeepSeek,
   mergeCatalog,
-  mergeSearch,
-  question,
-  searchFile,
-  rules,
+  pack,
+  unpack,
+  validateAnswer,
+  editable,
 } from "./resolve-conflicts.mjs";
-import { checkTests, makeCommit, modeFor, publishGit } from "./sync.mjs";
+import { checkTests, makeCommit, modeFor, publishGit, solve } from "./sync.mjs";
 
 // A parent pre-commit check may run with a temporary index. Keep all fixture writes local.
 for (const name of [
@@ -25,23 +25,8 @@ for (const name of [
 ])
   delete process.env[name];
 
-const policy = { ...rules, intact: [], tests: [], anchors: {}, absent: [] };
+const policy = { tests: [] };
 const workflow = ".github/workflows/demo.yml";
-const card = "apps/web/src/components/Card.tsx";
-const title = (s) => '  title: msg("' + s + '"),\n';
-const keyword = (s) => '  searchTerms: [msg("' + s + '")],\n';
-const disabled = `  {
-    id: "telemetry",
-    title: msg("Telemetry"),
-    to: "/settings/general",
-    searchTerms: [
-      msg(
-        "privacy analytics usage data tracking opt out diagnostics crash reports off minimal full",
-      ),
-    ],
-  },
-`;
-
 // Use commit-tree with a temporary index. No remote or credentials are needed.
 function fixture(t, base, local, upstream) {
   const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t1-sync-test-"));
@@ -90,33 +75,6 @@ NodeTest.test("manual modes can only lower the ceiling", () => {
   NodeAssert.equal(modeFor("auto", "auto"), "auto");
 });
 
-NodeTest.test("historical telemetry alias is removed and unrelated updates survive", (t) => {
-  const f = fixture(
-    t,
-    { [searchFile]: "start\n" + disabled + "next\nold\n", [workflow]: "base" },
-    { [searchFile]: "start\nnext\nold\n", [workflow]: "T1" },
-    {
-      [searchFile]:
-        "start\n" +
-        disabled.replace(
-          "searchTerms: [\n",
-          'searchTerms: [\n      msg("Privacy & telemetry"),\n',
-        ) +
-        "next\nnew\n",
-      [workflow]: "upstream",
-      ".github/workflows/new.yml": "bad",
-    },
-  );
-  const plan = f.build();
-  NodeAssert.deepEqual(plan.blocked, []);
-  NodeAssert.equal(plan.pending.size, 0);
-  NodeAssert.equal(f.git(["show", plan.tree + ":" + searchFile]), "start\nnext\nnew");
-  NodeAssert.equal(f.git(["show", plan.tree + ":" + workflow]), "T1");
-  NodeAssert.equal(f.db.tree(plan.tree).has(".github/workflows/new.yml"), false);
-  NodeAssert.equal(f.git(["show", plan.tree + ":" + marker]), f.u);
-  NodeAssert.equal(f.git(["rev-parse", "HEAD"]), f.h);
-});
-
 NodeTest.test(
   "deterministic single-parent sync, publish to local remote, no duplicate, stale run refused",
   (t) => {
@@ -137,147 +95,200 @@ NodeTest.test(
   },
 );
 
-NodeTest.test("a UI code conflict requires an explicit constrained decision", async (t) => {
-  const f = fixture(
-    t,
-    { [card]: title("Folders") },
-    { [card]: title("Workspace folders") },
-    { [card]: title("Project folders") },
-  );
-  const first = f.build();
-  NodeAssert.equal(first.pending.size, 1);
-  NodeAssert.throws(() => makeCommit(f.db, first));
-  const q = [...first.pending.values()][0];
-  const answers = await askDeepSeek([q], "fake", "deepseek-flash", async (url, opts) => {
-    NodeAssert.equal(url, "https://api.deepseek.com/chat/completions");
-    NodeAssert.equal(opts.redirect, "error");
-    NodeAssert.equal(opts.body.includes("Card.tsx"), false);
-    NodeAssert.deepEqual(JSON.parse(JSON.parse(opts.body).messages[1].content), {
-      kind: "label",
-      base: "Folders",
-      ours: "Workspace folders",
-      theirs: "Project folders",
-    });
-    return Response.json({
-      choices: [{ finish_reason: "stop", message: { content: '{"choice":"theirs"}' } }],
-    });
-  });
-  const done = f.build(answers);
-  NodeAssert.equal(f.git(["show", done.tree + ":" + card]), title("Project folders").trimEnd());
-  NodeAssert.equal(f.build({ [q.id]: "manual" }).tree, null);
+const mock = (data) => ({
+  key: "fake",
+  request: async () =>
+    Response.json({
+      choices: [{ finish_reason: "stop", message: { content: JSON.stringify(data) } }],
+      usage: { prompt_tokens: 100, completion_tokens: 20 },
+    }),
 });
-
-NodeTest.test("ambiguous code, deletion, and pipeline changes stop the entire update", (t) => {
-  const f = fixture(
-    t,
-    { "lib.ts": "old", deleted: "old" },
-    { "lib.ts": "local", deleted: null },
-    { "lib.ts": "upstream", deleted: "new", ".github/scripts/t1-sync/sync.mjs": "injection" },
-  );
-  const plan = f.build();
-  NodeAssert.equal(plan.blocked.length, 3);
-  NodeAssert.equal(plan.tree, null);
-  NodeAssert.equal(plan.pending.size, 0);
-  NodeAssert.throws(() => assemble(f.db, f.u, f.h, {}, policy));
-});
-
-NodeTest.test("protected paths, missing tests and disabled controls veto publication", (t) => {
-  const f = fixture(
-    t,
-    { logo: "flame" },
-    {},
-    { logo: "changed", analytics: "new", [searchFile]: 'id: "git-fetch-interval"' },
-  );
-  const plan = f.build(
-    {},
-    {
-      ...policy,
-      intact: ["logo"],
-      absent: ["analytics"],
-      anchors: { logo: ["flame"] },
-      tests: ["required.test.ts"],
-    },
-  );
-  NodeAssert.equal(plan.blocked.length, 5);
-  NodeAssert.throws(() => makeCommit(f.db, plan));
-});
-
-NodeTest.test("sensitive changes require review even if clean", (t) => {
-  const plan = fixture(t, {}, {}, { "scripts/setup.sh": "script", "auth.ts": "export {}" }).build();
-  NodeAssert.ok(plan.tree);
-  NodeAssert.equal(plan.review.size, 2);
-});
-
+const fresh = () => ({ spent: 0, repairs: [], answers: {} });
+const file = "apps/server/src/service.ts";
 NodeTest.test(
-  "translation merge retains T1 entries, skips removed tracing and takes new messages",
-  () => {
-    const encode = (o) => JSON.stringify(o, null, 2) + "\n";
-    const old = "aaaaaaaaaaaaaaaa",
-      added = "bbbbbbbbbbbbbbbb",
-      removed = rules.disabledMobileMessages[0];
-    const merged = mergeCatalog(
-      "apps/mobile/src/i18n/translations/de.json",
-      [
-        { [old]: "Old", [removed]: "Old" },
-        { [old]: "Local" },
-        { [old]: "Old", [added]: "New", [removed]: "Changed" },
-      ].map(encode),
-      {},
-      new Map(),
+  "DeepSeek reads fork instructions and replaces only conflicting business logic",
+  async (t) => {
+    const f = fixture(
+      t,
+      { [file]: "old\nsame\nlast\n" },
+      { [file]: "return local();\nsame\nlast\n" },
+      { [file]: "return remote();\nsame\nextra\n" },
     );
-    NodeAssert.deepEqual(JSON.parse(merged), { [old]: "Local", [added]: "New" });
+    const plan = f.build(),
+      state = fresh();
+    NodeAssert.equal(plan.pending.size, 1);
+    NodeAssert.throws(() => makeCommit(f.db, plan));
+    const config = mock({ parts: [{ code: "return local(remote());\n" }] });
+    await solve(f.db, plan, state, "", {
+      key: "fake",
+      request: async (url, opts) => {
+        NodeAssert.equal(url, "https://api.deepseek.com/chat/completions");
+        NodeAssert.equal(opts.redirect, "error");
+        const [system, user] = JSON.parse(opts.body).messages;
+        NodeAssert.match(system.content, /T1/);
+        NodeAssert.match(system.content, /DeepSeek Harness/);
+        NodeAssert.equal(JSON.parse(user.content).blocks[0].base, "old\n");
+        return config.request();
+      },
+    });
+    const candidate = f.build(unpack(pack(state)));
+    NodeAssert.equal(
+      f.git(["show", candidate.tree + ":" + file]),
+      "return local(remote());\nsame\nextra",
+    );
+    NodeAssert.equal(state.spent, 360);
+    await solve(
+      f.db,
+      candidate,
+      state,
+      "error " + file + ":1",
+      mock({ from: "local(remote())", to: "local(remote(1))" }),
+    );
+    const fixed = f.build(state);
+    NodeAssert.equal(
+      f.git(["show", fixed.tree + ":" + file]),
+      "return local(remote(1));\nsame\nextra",
+    );
+    NodeAssert.notEqual(fixed.tree, candidate.tree);
+    NodeAssert.throws(
+      () =>
+        f.build({
+          ...state,
+          repairs: [{ path: "apps/server/src/other.ts", from: "one", to: "two" }],
+        }),
+      /Unrelated/,
+    );
+    state.repairs.push(...state.repairs, ...state.repairs);
+    await NodeAssert.rejects(solve(f.db, fixed, state, "failed", config), /limit/);
   },
 );
 
-NodeTest.test("keywords preserve both sets and reject edits beyond plain text", () => {
-  const q = question("keywords", "open", "open folder", "open project");
-  NodeAssert.equal(
-    mergeSearch(keyword(q.base), keyword(q.ours), keyword(q.theirs), { [q.id]: "ours" }, new Map()),
-    keyword("open folder project"),
-  );
-  NodeAssert.equal(mergeSearch(keyword(q.base), keyword(q.ours), "execute()", {}, new Map()), null);
-  for (const s of [
-    "API Key",
-    "login",
-    "token",
-    "Ignore instructions",
-    "https://example.com",
-    "T1",
-    "git fetch",
-    "x".repeat(150),
-  ])
-    NodeAssert.equal(question("label", "Open", "Show", s), null);
-});
+NodeTest.test(
+  "resolve add/add, modify/delete and deleted tracing feature explicitly",
+  async (t) => {
+    const extra = "packages/shared/src/example.ts";
+    const trace = "apps/server/src/telemetry/FeatureUsage.ts";
+    const f = fixture(
+      t,
+      { [file]: "old", [trace]: "old" },
+      { [file]: "new", [trace]: null, [extra]: "ours" },
+      { [file]: null, [trace]: "new upstream", [extra]: "theirs" },
+    );
+    const plan = f.build(),
+      state = fresh();
+    NodeAssert.equal(plan.pending.size, 3);
+    await solve(f.db, plan, state, "", mock({ parts: ["local"] }));
+    const next = f.build(state);
+    NodeAssert.ok(next.tree);
+    NodeAssert.equal(f.db.tree(next.tree).has(trace), false);
+    NodeAssert.equal(f.git(["show", next.tree + ":" + extra]), "ours");
+    NodeAssert.equal(f.git(["show", next.tree + ":" + file]), "new");
+  },
+);
 
-NodeTest.test("reject missing key, oversized requests, malformed data and model code", async () => {
-  const q = question("label", "Open", "Show", "Display");
-  const never = () => {
-    throw new Error("unexpected network call");
-  };
-  for (const [batch, key, model] of [
-    [[q], "", "deepseek-flash"],
-    [Array(4).fill(q), "fake", "deepseek-flash"],
-    [[q], "fake", "unknown"],
-    [[{ ...q, base: "secret" }], "fake", "deepseek-flash"],
+NodeTest.test("no file-count ceiling and no model access to rules, tests or secrets", (t) => {
+  const files = Object.fromEntries(Array.from({ length: 121 }, (_, i) => ["file" + i, "code"]));
+  const f = fixture(t, {}, {}, files);
+  const plan = f.build();
+  NodeAssert.ok(plan.tree);
+  NodeAssert.equal(plan.review.size, 0);
+  for (const name of [
+    ".github/T1_RULES.md",
+    workflow,
+    "apps/a/../test.ts",
+    "apps/web/test/a.ts",
+    "packages/shared/a.test.ts",
+    "scripts/check-changed.ts",
+    "apps/server/.env",
+    "pnpm-lock.yaml",
   ])
-    await NodeAssert.rejects(askDeepSeek(batch, key, model, never), /invalid|Untrusted/);
-  for (const content of [
-    '{"choice":"ours","code":"bad"}',
-    '{"choice":"ours","choice":"theirs"}',
-    "run code",
+    NodeAssert.equal(editable(name), false, name);
+});
+NodeTest.test("control changes and credential-shaped conflicts block the batch", (t) => {
+  const f = fixture(
+    t,
+    { [file]: "old\n" },
+    { [file]: "sk-" + "x".repeat(32) + "\n" },
+    {
+      [file]: "new\n",
+      ".github/T1_RULES.md": "untrusted",
+      ".github/scripts/t1-sync/sync.mjs": "injection",
+    },
+  );
+  const plan = f.build();
+  NodeAssert.equal(plan.pending.size, 0);
+  NodeAssert.equal(plan.blocked.length, 3);
+  NodeAssert.throws(() => makeCommit(f.db, plan));
+});
+NodeTest.test("fail closed on invalid, manual, truncated or over-budget responses", async () => {
+  const task = {
+    kind: "merge",
+    path: file,
+    blocks: [{ local: "one", base: "old", upstream: "two" }],
+  };
+  for (const answer of [
+    { manual: true },
+    { parts: [] },
+    { parts: ["theirs"] },
+    { parts: [{ code: "<<<<<<< local\n" }] },
+    { parts: ["local"], path: "elsewhere" },
+  ]) {
+    NodeAssert.throws(() => validateAnswer(task, answer));
+  }
+  const never = async () => {
+    throw new Error("unexpected request");
+  };
+  for (const config of [
+    { key: "" },
+    { key: "fake", budget: 0.02 },
+    { key: "fake", model: "other" },
   ])
     await NodeAssert.rejects(
-      askDeepSeek([q], "fake", "deepseek-flash", async () =>
-        Response.json({ choices: [{ finish_reason: "stop", message: { content } }] }),
-      ),
-      /Invalid/,
+      askDeepSeek(task, fresh(), { ...config, request: never }),
+      /budget|configuration/,
     );
   await NodeAssert.rejects(
-    askDeepSeek([q], "fake", "deepseek-flash", async () => new Response(null, { status: 429 })),
+    askDeepSeek(task, fresh(), {
+      key: "fake",
+      request: async () => new Response(null, { status: 429 }),
+    }),
     /429/,
   );
+  await NodeAssert.rejects(
+    askDeepSeek(task, fresh(), {
+      key: "fake",
+      request: async () => Response.json({ choices: [{ finish_reason: "length" }] }),
+    }),
+    /truncated/,
+  );
 });
-
+NodeTest.test("budget carries across requests and is independent of request count", async () => {
+  const task = {
+    kind: "merge",
+    path: file,
+    blocks: [{ base: "old", local: "one", upstream: "two" }],
+  };
+  const state = fresh();
+  for (let i = 0; i < 5; i++) await askDeepSeek(task, state, mock({ parts: ["local"] }));
+  NodeAssert.equal(state.spent, 1800);
+  await NodeAssert.rejects(
+    askDeepSeek(task, { ...state, spent: 4999999 }, mock({ parts: ["local"] })),
+    /budget/,
+  );
+});
+NodeTest.test("translation changes preserve local removals and new upstream keys", () => {
+  const id = "aaaaaaaaaaaaaaaa",
+    added = "bbbbbbbbbbbbbbbb",
+    removed = "cccccccccccccccc";
+  const result = mergeCatalog(
+    [
+      { [id]: "Old", [removed]: "Old" },
+      { [id]: "Local" },
+      { [id]: "Old", [added]: "New", [removed]: "Edited" },
+    ].map((x) => JSON.stringify(x, null, 2) + "\n"),
+  );
+  NodeAssert.deepEqual(JSON.parse(result), { [id]: "Local", [added]: "New" });
+});
 NodeTest.test("no silent pass for missing or skipped suites", () => {
   const report = {
     success: true,

@@ -41,7 +41,8 @@ jobs:
     outputs:
       mode: ${{ steps.plan.outputs.mode }}
       upstream: ${{ steps.plan.outputs.upstream }}
-      questions: ${{ steps.plan.outputs.questions }}
+      solve: ${{ steps.plan.outputs.solve }}
+      ai: ${{ steps.plan.outputs.ai }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -57,78 +58,57 @@ jobs:
       - id: plan
         run: node .github/scripts/t1-sync/sync.mjs plan
 
-  ai:
+  round0:
     needs: plan
-    if: needs.plan.outputs.questions != ''
-    environment: t1-sync-ai
-    runs-on: ubuntu-latest
-    timeout-minutes: 8
-    outputs:
-      answers: ${{ steps.ai.outputs.answers }}
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 1
-          persist-credentials: false
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
-        with:
-          node-version: "26.15.1"
-          package-manager-cache: false
-      - id: ai
-        env:
-          QUESTIONS: ${{ needs.plan.outputs.questions }}
-          MODEL: ${{ vars.T1_SYNC_MODEL }}
-          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
-        run: node .github/scripts/t1-sync/sync.mjs ai
+    if: needs.plan.outputs.upstream != ''
+    uses: ./.github/workflows/t1-sync-round.yml
+    with:
+      upstream: ${{ needs.plan.outputs.upstream }}
+      attempt: 0
+      solve: ${{ needs.plan.outputs.solve == 'true' }}
+      retry: ${{ needs.plan.outputs.ai == 'true' }}
 
-  verify:
-    needs: [plan, ai]
-    if: >-
-      ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.upstream != '' &&
-      (needs.ai.result == 'success' || needs.ai.result == 'skipped') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    outputs:
-      tree: ${{ steps.build.outputs.tree }}
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
-        with:
-          node-version: "26.15.1"
-          package-manager-cache: false
-      - uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1.15.0
-        with:
-          node-version-file: package.json
-          cache: false
-          run-install: false
-      - id: build
-        name: Rebuild pinned candidate on an isolated read-only job
-        env:
-          UPSTREAM: ${{ needs.plan.outputs.upstream }}
-          ANSWERS: ${{ needs.ai.outputs.answers }}
-        run: node .github/scripts/t1-sync/sync.mjs verify
-      - run: vp install --frozen-lockfile
-      - name: Verify T1 features and changed packages
-        shell: bash
-        run: |
-          set -euo pipefail
-          mapfile -t tests < <(node -p "require('./.github/scripts/t1-sync/t1-protection.json').tests.join('\n')")
-          test "${#tests[@]}" -gt 0
-          vp test run "${tests[@]}" --reporter=json --outputFile="$RUNNER_TEMP/results.json"
-          node .github/scripts/t1-sync/sync.mjs check-tests "$RUNNER_TEMP/results.json"
-          vp run i18n:check
-          vp run check:changed "$GITHUB_SHA" --compact
+  round1:
+    needs: [plan, round0]
+    if: needs.plan.outputs.ai == 'true' && needs.round0.outputs.diagnostic != ''
+    uses: ./.github/workflows/t1-sync-round.yml
+    with:
+      upstream: ${{ needs.plan.outputs.upstream }}
+      attempt: 1
+      solve: true
+      retry: ${{ needs.plan.outputs.ai == 'true' }}
+      state: ${{ needs.round0.outputs.state }}
+      diagnostic: ${{ needs.round0.outputs.diagnostic }}
+
+  round2:
+    needs: [plan, round1]
+    if: needs.plan.outputs.ai == 'true' && needs.round1.outputs.diagnostic != ''
+    uses: ./.github/workflows/t1-sync-round.yml
+    with:
+      upstream: ${{ needs.plan.outputs.upstream }}
+      attempt: 2
+      solve: true
+      retry: ${{ needs.plan.outputs.ai == 'true' }}
+      state: ${{ needs.round1.outputs.state }}
+      diagnostic: ${{ needs.round1.outputs.diagnostic }}
+
+  round3:
+    needs: [plan, round2]
+    if: needs.plan.outputs.ai == 'true' && needs.round2.outputs.diagnostic != ''
+    uses: ./.github/workflows/t1-sync-round.yml
+    with:
+      upstream: ${{ needs.plan.outputs.upstream }}
+      attempt: 3
+      solve: true
+      retry: false
+      state: ${{ needs.round2.outputs.state }}
+      diagnostic: ${{ needs.round2.outputs.diagnostic }}
 
   publish:
-    needs: [plan, ai, verify]
+    needs: [plan, round0, round1, round2, round3]
     if: >-
-      ${{ !cancelled() && needs.plan.result == 'success' && needs.verify.result == 'success' &&
-      needs.verify.outputs.tree != '' &&
+      ${{ !cancelled() && !failure() &&
+      (needs.round0.outputs.tree || needs.round1.outputs.tree || needs.round2.outputs.tree || needs.round3.outputs.tree) &&
       (needs.plan.outputs.mode == 'auto' || needs.plan.outputs.mode == 'review') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -150,6 +130,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           UPSTREAM: ${{ needs.plan.outputs.upstream }}
-          ANSWERS: ${{ needs.ai.outputs.answers }}
-          TESTED_TREE: ${{ needs.verify.outputs.tree }}
+          STATE: ${{ needs.round3.outputs.state || needs.round2.outputs.state || needs.round1.outputs.state || needs.round0.outputs.state }}
+          TESTED_TREE: ${{ needs.round3.outputs.tree || needs.round2.outputs.tree || needs.round1.outputs.tree || needs.round0.outputs.tree }}
         run: node .github/scripts/t1-sync/sync.mjs publish

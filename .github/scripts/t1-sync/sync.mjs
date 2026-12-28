@@ -1,13 +1,11 @@
 import * as NodeFS from "node:fs";
 import { assemble, marker, official, repo, sha } from "./merge.mjs";
-import { askDeepSeek, digest, question, rules } from "./resolve-conflicts.mjs";
+import { askDeepSeek, digest, checks, repairTask, pack, unpack } from "./resolve-conflicts.mjs";
 
 const env = process.env;
 const repository = "sjhmars/t3code";
 const origin = "https://github.com/" + repository + ".git";
 const modes = ["off", "dry-run", "review", "auto"];
-const encode = (obj) => Buffer.from(JSON.stringify(obj)).toString("base64");
-const decode = (s) => JSON.parse(Buffer.from(s, "base64").toString("utf8"));
 const summary = (line) => NodeFS.appendFileSync(env.GITHUB_STEP_SUMMARY, line + "\n");
 const output = (key, value) => {
   if (!/^[a-zA-Z0-9+/=_-]*$/.test(String(value))) throw new Error("Invalid job output");
@@ -43,6 +41,11 @@ function report(plan, mode) {
       plan.review.size,
   );
   if (plan.base === plan.upstream) summary("没有新的上游提交。");
+  if (plan.pending.size) {
+    summary("\n### 待 AI 合并的文件\n");
+    for (const q of plan.pending.values())
+      summary("- `" + display(q.path) + "` · " + q.blocks.length + " 处");
+  }
   if (plan.blocked.length) {
     summary("\n### 需人工处理，未推送任何代码\n");
     for (const item of plan.blocked.slice(0, 150))
@@ -50,7 +53,7 @@ function report(plan, mode) {
     if (plan.blocked.length > 150) summary("其余 " + (plan.blocked.length - 150) + " 项省略。");
   }
   if (plan.review.size) {
-    summary("\n### 敏感改动或大批量更新，即使测试通过也只允许草稿 PR\n");
+    summary("\n### 敏感改动，即使测试通过也只允许草稿 PR\n");
     for (const file of Array.from(plan.review).slice(0, 25)) summary("- `" + display(file) + "`");
   }
   if (plan.tree) summary("\n候选树 `" + plan.tree + "`");
@@ -165,7 +168,7 @@ async function publish(db, plan, mode) {
   );
 }
 
-export function checkTests(report, expected = rules.tests) {
+export function checkTests(report, expected = checks.tests) {
   if (!report.success || !report.numPassedTests || report.numFailedTests)
     throw new Error("Failed T1 tests");
   for (const path of expected) {
@@ -173,7 +176,7 @@ export function checkTests(report, expected = rules.tests) {
     if (suite?.status !== "passed" || !suite.assertionResults.length)
       throw new Error("Missing or failed T1 tests in " + path);
     // VCS suites include platform- and Git-version-specific skips. The T1 checks must run.
-    const required = rules.requiredVcsTests[path];
+    const required = checks.requiredVcsTests[path];
     const passed = required
       ? required.every((title) =>
           suite.assertionResults.some((t) => t.title === title && t.status === "passed"),
@@ -183,6 +186,19 @@ export function checkTests(report, expected = rules.tests) {
   }
 }
 export async function runWorkflow(command) {
+  if (command === "diagnose") {
+    const data = NodeFS.readFileSync(process.argv[3], "utf8").replace(/\x1b\[[0-9;]*m/g, "");
+    const diagnostic = data
+      .split("\n")
+      .filter((l) => /error|fail|expected|actual|apps\/|packages\/|scripts\/|\.tsx?[:(]/i.test(l))
+      .map((l) => l.slice(0, 500))
+      .join("\n")
+      .slice(0, 10000);
+    if (!diagnostic.trim()) throw new Error("No useful diagnostics for AI repair");
+    output("diagnostic", pack(diagnostic));
+    summary("验证失败，准备针对本次变更进行局部修复。");
+    return;
+  }
   if (command === "check-tests") {
     checkTests(JSON.parse(NodeFS.readFileSync(process.argv[3], "utf8")));
     return;
@@ -206,35 +222,27 @@ export async function runWorkflow(command) {
     summary("同步已暂停。");
     return;
   }
-  if (command === "ai") {
-    if (!ai) throw new Error("AI disabled");
-    if (!env.DEEPSEEK_API_KEY) throw new Error("Missing DEEPSEEK_API_KEY in t1-sync-ai");
-    const questions = decode(env.QUESTIONS);
-    let choices;
-    try {
-      choices = await askDeepSeek(questions, env.DEEPSEEK_API_KEY, env.MODEL || "deepseek-flash");
-    } catch (error) {
-      throw new Error(
-        /^DeepSeek HTTP \d{3}/.test(error.message)
-          ? error.message
-          : "DeepSeek failed or returned an invalid decision",
-        { cause: error },
+  const probe = env.PROBE === "true" && !scheduled;
+  if (probe) {
+    if (!ai || mode !== "dry-run") throw new Error("Probe requires explicit dry-run AI permission");
+    if (command === "plan") {
+      output("upstream", "probe");
+      output("solve", "true");
+      summary("只测试合成代码，不发布。");
+    } else if (command === "ai") {
+      await askDeepSeek(
+        {
+          kind: "merge",
+          path: "demo.ts",
+          blocks: [
+            { base: "const n = 1;", local: "const n = 2;", upstream: "export const n = 1;" },
+          ],
+        },
+        { spent: 0 },
+        options(),
       );
-    }
-    output("answers", encode(choices));
-    summary(
-      "DeepSeek 已返回 " + questions.length + " 项判断。仅允许受限选项，原始内容未写入日志。",
-    );
-    return;
-  }
-  if (command === "plan" && env.PROBE === "true" && !scheduled) {
-    if (!ai || mode !== "dry-run")
-      throw new Error("Select dry-run and explicitly enable AI in both settings and dispatch");
-    output(
-      "questions",
-      encode([question("label", "Show folders", "Show project folders", "Show workspace folders")]),
-    );
-    summary("仅测试模型连接。使用一条合成文案，不读取业务代码、不发布。");
+      summary("已收到有效的 DeepSeek 测试响应。");
+    } else throw new Error("Invalid probe command");
     return;
   }
   const planning = command === "plan";
@@ -249,25 +257,34 @@ export async function runWorkflow(command) {
   const upstream = db.git(["rev-parse", "FETCH_HEAD"]);
   if (!sha.test(upstream) || (!planning && upstream !== env.UPSTREAM))
     throw new Error("Wrong upstream");
-  const responses = env.ANSWERS ? decode(env.ANSWERS) : {};
-  const plan = assemble(db, head, upstream, responses);
-  report(plan, mode);
-  if (head !== env.GITHUB_SHA || plan.base === upstream) return;
+  const state = env.STATE ? unpack(env.STATE) : { answers: {}, repairs: [], spent: 0 };
+  if (command !== "plan" && !ai && (state.repairs.length || Object.keys(state.answers).length))
+    throw new Error("AI state not authorized");
+  const plan = assemble(db, head, upstream, state);
+  if (command !== "ai") report(plan, mode);
   if (planning) {
-    output("mode", mode);
-    if (!plan.blocked.length && plan.pending.size && ai) {
-      output("questions", encode([...plan.pending.values()]));
-    } else if (plan.blocked.length || plan.pending.size) {
-      summary("本轮未写入。请先处理阻塞项，或在允许的文案冲突上启用 AI。");
+    if (plan.base === upstream) return;
+    if (plan.blocked.length || (plan.pending.size && !ai)) {
+      summary("本轮不写入，需人工处理或开启 AI。");
       if (mode !== "dry-run") throw new Error("Manual intervention required");
-      console.log("::warning::Manual conflicts remain. See the step summary.");
+      console.log("::warning::Manual conflicts remain. See summary.");
       return;
     }
+    output("mode", mode);
     output("upstream", upstream);
+    output("solve", String(plan.pending.size > 0));
+    output("ai", String(ai));
+    return;
+  }
+  if (command === "ai") {
+    if (!ai || plan.blocked.length) throw new Error("AI disabled or blocked");
+    await solve(db, plan, state, env.DIAGNOSTIC ? unpack(env.DIAGNOSTIC) : "", options());
+    output("state", pack(state));
+    summary("本轮累计估算费用约 " + (state.spent / 1e6).toFixed(4) + " 元。");
     return;
   }
   if (!plan.tree || plan.blocked.length || plan.pending.size)
-    throw new Error("Candidate not safe to test or publish");
+    throw new Error("Incomplete candidate");
   if (command === "verify") {
     const commit = makeCommit(db, plan);
     db.git(["checkout", "--detach", "--quiet", commit]);
@@ -278,6 +295,32 @@ export async function runWorkflow(command) {
   }
   if (command !== "publish") throw new Error("Invalid sync command");
   await publish(db, plan, mode);
+}
+
+function options() {
+  const key = env.DEEPSEEK_API_KEY;
+  if (!key) throw new Error("Missing DEEPSEEK_API_KEY in t1-sync-ai");
+  return {
+    key,
+    log: summary,
+    model: env.MODEL || "deepseek-flash",
+    budget: Number(env.BUDGET || 5),
+  };
+}
+
+export async function solve(db, plan, state, diagnostic, config) {
+  if (diagnostic) {
+    if (!plan.tree || state.repairs.length >= 3) throw new Error("Repair limit or no candidate");
+    const task = repairTask(db, plan, diagnostic);
+    config.log?.("修复 `" + display(task.path) + "`");
+    const edit = await askDeepSeek(task, state, config);
+    state.repairs.push({ path: task.path, ...edit });
+  } else {
+    for (const [id, task] of plan.pending) {
+      config.log?.("合并 `" + display(task.path) + "`");
+      state.answers[id] = await askDeepSeek(task, state, config);
+    }
+  }
 }
 
 if (import.meta.main) {
