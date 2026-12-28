@@ -15,10 +15,14 @@ const server = NodeHttp.createServer((incoming, outgoing) => {
       res.pipe(outgoing);
     },
   );
-  upstream.on("error", () => outgoing.destroy());
+  upstream.on("error", (error) => {
+    console.error("Gateway socket error", error.code);
+    outgoing.destroy();
+  });
   incoming.pipe(upstream);
 });
 server.listen(0, "127.0.0.1", () => {
+  console.error("Gateway listening");
   const child = NodeChildProcess.spawn(
     process.execPath,
     ["/tools/node_modules/@deepseek-ai/dsh/lib/bin.js", ...process.argv.slice(2)],
