@@ -112,11 +112,46 @@ jobs:
       state: ${{ needs.round2.outputs.state }}
       diagnostic: ${{ needs.round2.outputs.diagnostic }}
 
-  publish:
+  audit:
     needs: [plan, round0, round1, round2, round3]
     if: >-
       ${{ !cancelled() && !failure() &&
       (needs.round0.outputs.tree || needs.round1.outputs.tree || needs.round2.outputs.tree || needs.round3.outputs.tree) &&
+      needs.plan.outputs.ai == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: t1-sync-ai
+    outputs:
+      tree: ${{ steps.audit.outputs.tree }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: "26.15.1"
+          package-manager-cache: false
+      - id: audit
+        name: Review the tested T1 functionality with DeepSeek
+        env:
+          MODEL: ${{ vars.T1_SYNC_MODEL }}
+          BUDGET: ${{ vars.T1_SYNC_BUDGET_CNY }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          PASSED: ${{ needs.round3.outputs.passed || needs.round2.outputs.passed || needs.round1.outputs.passed || needs.round0.outputs.passed }}
+          UPSTREAM: ${{ needs.plan.outputs.upstream }}
+          STATE: ${{ needs.round3.outputs.state || needs.round2.outputs.state || needs.round1.outputs.state || needs.round0.outputs.state }}
+          TESTED_TREE: ${{ needs.round3.outputs.tree || needs.round2.outputs.tree || needs.round1.outputs.tree || needs.round0.outputs.tree }}
+        run: node .github/scripts/t1-sync/sync.mjs audit
+
+  publish:
+    needs: [plan, round0, round1, round2, round3, audit]
+    if: >-
+      ${{ !cancelled() && !failure() &&
+      (needs.round0.outputs.tree || needs.round1.outputs.tree || needs.round2.outputs.tree || needs.round3.outputs.tree) &&
+      ((needs.plan.outputs.ai == 'true' && needs.audit.result == 'success' && needs.audit.outputs.tree != '') ||
+       (needs.plan.outputs.ai == 'false' && needs.audit.result == 'skipped')) &&
       (needs.plan.outputs.mode == 'auto' || needs.plan.outputs.mode == 'review') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -136,6 +171,7 @@ jobs:
       # Do not check out or execute the candidate in the write-capable job.
       - name: Recompute the tested tree and publish within policy
         env:
+          AUDITED_TREE: ${{ needs.audit.outputs.tree }}
           GH_TOKEN: ${{ github.token }}
           UPSTREAM: ${{ needs.plan.outputs.upstream }}
           STATE: ${{ needs.round3.outputs.state || needs.round2.outputs.state || needs.round1.outputs.state || needs.round0.outputs.state }}

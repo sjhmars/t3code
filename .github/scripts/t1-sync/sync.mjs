@@ -1,7 +1,15 @@
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import { assemble, marker, official, repo, sha } from "./merge.mjs";
-import { askDeepSeek, digest, checks, repairTask, pack, unpack } from "./resolve-conflicts.mjs";
+import {
+  askDeepSeek,
+  auditTask,
+  digest,
+  checks,
+  repairTask,
+  pack,
+  unpack,
+} from "./resolve-conflicts.mjs";
 
 const env = process.env;
 const repository = "sjhmars/t3code";
@@ -201,7 +209,9 @@ export async function runWorkflow(command) {
     return;
   }
   if (command === "check-tests") {
-    checkTests(JSON.parse(NodeFS.readFileSync(process.argv[3], "utf8")));
+    const results = JSON.parse(NodeFS.readFileSync(process.argv[3], "utf8"));
+    checkTests(results);
+    if (env.GITHUB_OUTPUT) output("passed", results.numPassedTests);
     return;
   }
   if (
@@ -301,6 +311,18 @@ export async function runWorkflow(command) {
     output("tree", plan.tree);
     return;
   }
+  if (command === "audit") {
+    if (!ai) throw new Error("AI audit disabled");
+    try {
+      await audit(db, plan, state, env.TESTED_TREE, Number(env.PASSED), options());
+      output("tree", plan.tree);
+    } finally {
+      summary("含复核累计估算费用约 " + (state.spent / 1e6).toFixed(4) + " 元。");
+    }
+    return;
+  }
+  if (command === "publish" && ai && env.AUDITED_TREE !== plan.tree)
+    throw new Error("Candidate not approved by final review");
   if (command !== "publish") throw new Error("Invalid sync command");
   await publish(db, plan, mode);
 }
@@ -353,6 +375,27 @@ function options() {
   };
 }
 
+export async function audit(db, plan, state, testedTree, passed, config) {
+  if (!plan.tree || plan.tree !== testedTree || plan.blocked.length || plan.pending.size)
+    throw new Error("Review requires the tested tree");
+  const task = auditTask(db, plan, state, passed);
+  config.log?.(
+    "桌面构建、国际化和变更检查通过，T1 测试通过 " +
+      passed +
+      " 项。发送 " +
+      task.patches.length +
+      " 份差异片段，省略 " +
+      task.omitted +
+      " 个路径。",
+  );
+  const result = await askDeepSeek(task, state, config);
+  if (!result.pass) {
+    config.log?.("AI 复核未通过，停止发布。" + result.reason);
+    throw new Error("Final functional review requires attention");
+  }
+  config.log?.("AI 复核通过，所查差异中未发现明确功能回归。");
+}
+
 export async function solve(db, plan, state, diagnostic, config) {
   if (diagnostic) {
     if (!plan.tree || state.repairs.length >= 3) throw new Error("Repair limit or no candidate");
@@ -364,6 +407,7 @@ export async function solve(db, plan, state, diagnostic, config) {
     for (const [id, task] of plan.pending) {
       config.log?.("合并 `" + display(task.path) + "`");
       state.answers[id] = await askDeepSeek(task, state, config);
+      (state.resolved ??= []).push(task.path);
     }
   }
 }

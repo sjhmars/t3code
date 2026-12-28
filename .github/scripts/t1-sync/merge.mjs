@@ -221,6 +221,11 @@ export function assemble(db, head, upstream, state = {}, policy = checks) {
         updates.set(path, u);
         continue;
       }
+      // T1 intentionally removed the usage collector. Upstream edits must not revive it.
+      if (!h && b && u && path === "apps/server/src/telemetry/FeatureUsage.ts") {
+        result.merged.push(path);
+        continue;
+      }
       const answers = state.answers ?? {};
       const prior = result.pending.size;
       if (!h || !u || !b) {

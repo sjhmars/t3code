@@ -13,7 +13,15 @@ import {
   validateAnswer,
   editable,
 } from "./resolve-conflicts.mjs";
-import { checkTests, makeCommit, modeFor, publishGit, openCheckpoint, solve } from "./sync.mjs";
+import {
+  audit,
+  checkTests,
+  makeCommit,
+  modeFor,
+  publishGit,
+  openCheckpoint,
+  solve,
+} from "./sync.mjs";
 
 // A parent pre-commit check may run with a temporary index. Keep all fixture writes local.
 for (const name of [
@@ -177,7 +185,8 @@ NodeTest.test(
     );
     const plan = f.build(),
       state = fresh();
-    NodeAssert.equal(plan.pending.size, 3);
+    NodeAssert.equal(plan.pending.size, 2);
+    NodeAssert.ok(plan.merged.includes(trace));
     await solve(f.db, plan, state, "", mock({ parts: ["local"] }));
     const next = f.build(state);
     NodeAssert.ok(next.tree);
@@ -347,7 +356,7 @@ NodeTest.test(
       "   ",
       "bad-json-secret",
       { parts: [] },
-      { parts: ["local"], note: "extra" },
+      { parts: [null] },
       { parts: ["invalid"] },
       { parts: ["upstream"] },
     );
@@ -482,3 +491,82 @@ NodeTest.test("resume a partially split file without regenerating successful blo
   const cached = await askDeepSeek(task, fresh(), { ...replies().config, cache });
   NodeAssert.deepEqual(cached, answer);
 });
+
+NodeTest.test(
+  "equivalent replies need no corrective calls, including unambiguous deletions",
+  async () => {
+    for (const [item, expected] of [
+      [{ parts: [{ choice: "ours" }], note: "preserve T1" }, "local"],
+      ['```json\n{"resolution":"theirs"}\n```', "upstream"],
+      [{ code: "a();\n", reason: "combined" }, { code: "a();\n" }],
+      [["local"], "local"],
+      [{ result: "UPSTREAM" }, "upstream"],
+    ]) {
+      const { config, messages } = replies(item);
+      NodeAssert.deepEqual(await askDeepSeek(conflict(), fresh(), config), { parts: [expected] });
+      NodeAssert.equal(messages.length, 1);
+    }
+    for (const side of ["local", "upstream"]) {
+      const task = conflict();
+      task.blocks[0][side] = null;
+      for (const item of [null, "delete", { delete: true }, { code: null }, { action: "remove" }]) {
+        const { config } = replies({ parts: [item] });
+        const answer = await askDeepSeek(task, fresh(), config);
+        NodeAssert.deepEqual(answer, { parts: [side] });
+        NodeAssert.deepEqual(validateAnswer(task, answer), [null]);
+      }
+    }
+    const { config, messages } = replies(
+      { action: "delete" },
+      { parts: [{ action: "local", code: "something" }] },
+      { choice: "local" },
+    );
+    NodeAssert.deepEqual(await askDeepSeek(conflict(), fresh(), config), { parts: ["local"] });
+    NodeAssert.match(messages[1].prompt, /missing side/);
+    NodeAssert.match(messages[2].prompt, /choose one side/);
+  },
+);
+
+NodeTest.test(
+  "final review binds real test counts and filtered changes to the tested Git tree",
+  async (t) => {
+    const secret = "sk-" + "x".repeat(32);
+    const f = fixture(
+      t,
+      { [file]: "before\n" },
+      {},
+      { [file]: "after\n", "apps/server/src/key.ts": secret, "apps/foo.test.ts": "excluded" },
+    );
+    const plan = f.build();
+    const state = fresh();
+    const { config, messages, logs } = replies({ verdict: "pass", note: "ok" });
+    await NodeAssert.rejects(audit(f.db, plan, state, f.h, 10, config), /tested tree/);
+    await NodeAssert.rejects(audit(f.db, plan, state, plan.tree, 0, config), /count/);
+    NodeAssert.equal(messages.length, 0);
+    await audit(f.db, plan, state, plan.tree, 10, config);
+    NodeAssert.equal(messages.length, 1);
+    const [{ task, prompt }] = messages;
+    NodeAssert.equal(task.tree, plan.tree);
+    NodeAssert.equal(task.passed.t1Tests, 10);
+    NodeAssert.match(prompt, /DeepSeek Harness/);
+    NodeAssert.equal(task.patches.length, 1);
+    NodeAssert.equal(task.omitted, 2);
+    NodeAssert.match(task.patches[0].patch, /\+after/);
+    NodeAssert.ok(!JSON.stringify(messages).includes(secret));
+    NodeAssert.match(logs.join(" "), /复核通过/);
+    NodeAssert.equal(state.spent, 360);
+    for (const item of [
+      { verdict: "review", reason: "回归" + secret },
+      { ok: false },
+      { verdict: "pass", issues: ["regression"] },
+      { manual: true },
+      {},
+      "bad JSON",
+    ]) {
+      const stop = replies(item);
+      await NodeAssert.rejects(audit(f.db, plan, state, plan.tree, 10, stop.config));
+      NodeAssert.equal(stop.messages.length, 1);
+      NodeAssert.ok(!stop.logs.join(" ").includes(secret));
+    }
+  },
+);

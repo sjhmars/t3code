@@ -17,6 +17,8 @@ on:
         value: ${{ jobs.ai.outputs.state }}
       diagnostic:
         value: ${{ jobs.verify.outputs.diagnostic }}
+      passed:
+        value: ${{ jobs.verify.outputs.passed }}
       tree:
         value: ${{ jobs.verify.outputs.tree }}
 
@@ -84,6 +86,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     outputs:
+      passed: ${{ steps.test.outputs.passed }}
       tree: ${{ steps.passed.outputs.tree }}
       diagnostic: ${{ steps.retry.outputs.diagnostic }}
     steps:
