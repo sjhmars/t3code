@@ -50,7 +50,7 @@ async function invoke(args, prompt, session, synthetic) {
   let startup = "";
   child.stderr.on("data", (chunk) => {
     const message = chunk.toString();
-    if (synthetic) startup = (startup + message).slice(-3200);
+    if (synthetic) startup = (startup + message).slice(-16000);
     for (const hint of [
       "permission denied",
       "Unknown permission preset",
@@ -81,7 +81,7 @@ async function invoke(args, prompt, session, synthetic) {
     )
       .replace(/sk-[\w-]+|[A-Za-z0-9_-]{32,}/g, "[masked]")
       .replace(/[^\w,./ @()[\]_-]/g, " ")
-      .slice(-1800);
+      .slice(0, 3000);
     console.warn("Synthetic probe diagnostics " + detail);
   }
   if (invalid) throw new Error("Headless protocol or stdin failure");
@@ -147,6 +147,12 @@ export async function withAgent(root, state, kind, callback) {
         "HOME=/home/agent",
         "-e",
         "USER=agent",
+        // Load the locked Linux prebuild from /tools. A shared library copied to
+        // Docker's noexec tmpfs cannot be mapped with executable permissions.
+        "-e",
+        "NARB_DISABLE_NATIVE_CACHE=1",
+        "-e",
+        "NARB_DISABLE_LOCAL_BUILD=1",
         "-e",
         "SHELL=/bin/bash",
         "-e",
