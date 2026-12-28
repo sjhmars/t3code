@@ -284,11 +284,22 @@ NodeTest.test("requires a completed terminal event from the correct session", ()
 });
 
 NodeTest.test("gateway enforces model, cost, usage and credential boundaries", async () => {
-  for (const mode of ["ok", "no-usage", "wrong-model", "no-budget", "wrong-key", "http-failure"]) {
+  for (const mode of [
+    "ok",
+    "no-usage",
+    "wrong-model",
+    "no-budget",
+    "wrong-key",
+    "http-failure",
+    "retry",
+    "bad-usage",
+    "overloaded",
+  ]) {
     const state = fresh();
     let calls = 0;
     const gateway = meter({
       key: "server-secret",
+      delay: async () => {},
       token: "temporary",
       state,
       limit: mode === "no-budget" ? 1 : 5000000,
@@ -298,10 +309,14 @@ NodeTest.test("gateway enforces model, cost, usage and credential boundaries", a
         NodeAssert.equal(opts.headers["x-api-key"], "server-secret");
         NodeAssert.equal(opts.headers.authorization, undefined);
         if (mode === "http-failure") return new Response("no", { status: 401 });
+        if (mode === "overloaded" || (mode === "retry" && calls === 1))
+          return new Response("busy", { status: 503 });
         const events = [
           {
             type: "message_start",
-            message: { usage: { input_tokens: 100, cache_read_input_tokens: 12 } },
+            message: {
+              usage: { input_tokens: 100, cache_read_input_tokens: mode === "bad-usage" ? -1 : 12 },
+            },
           },
           { type: "message_delta", usage: { output_tokens: 10 } },
           { type: "message_stop" },
@@ -332,11 +347,20 @@ NodeTest.test("gateway enforces model, cost, usage and credential boundaries", a
         },
       );
       await res.text();
-      if (mode === "ok") {
+      if (mode === "ok" || mode === "retry") {
         gateway.check();
-        NodeAssert.equal(state.spent, 304);
+        NodeAssert.equal(state.spent, 281);
       } else NodeAssert.throws(() => gateway.check());
-      NodeAssert.equal(calls, ["ok", "no-usage", "http-failure"].includes(mode) ? 1 : 0);
+      NodeAssert.equal(
+        calls,
+        mode === "overloaded"
+          ? 3
+          : mode === "retry"
+            ? 2
+            : ["ok", "no-usage", "http-failure", "bad-usage"].includes(mode)
+              ? 1
+              : 0,
+      );
     } finally {
       gateway.close();
     }

@@ -146,6 +146,8 @@ jobs:
         with:
           path: ~/.local/share/pnpm/store
           key: ${{ steps.pnpm.outputs.cache-primary-key }}
+      - name: Prepare Chromium for provider wizard tests
+        run: node apps/web/node_modules/playwright/cli.js install chromium --only-shell
       - id: test
         name: Build desktop and verify T1 features and changed packages
         continue-on-error: true

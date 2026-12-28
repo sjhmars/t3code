@@ -1,8 +1,16 @@
 import * as NodeHttp from "node:http";
+import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeEvents from "node:events";
 
 // The credential never enters the worker. Only the Messages API on this fixed origin is reachable.
-export function meter({ key, token, state, limit, request = fetch }) {
+export function meter({
+  key,
+  token,
+  state,
+  limit,
+  request = fetch,
+  delay = NodeTimersPromises.setTimeout,
+}) {
   if (
     !key ||
     !token ||
@@ -41,25 +49,49 @@ export function meter({ key, token, state, limit, request = fetch }) {
     const before = state.spent;
     // Conservative peak rates in micro-CNY. Refuse unmetered responses and concurrent spending.
     const reserve = (length + 2048) * 2 + data.max_tokens * 8;
-    if (before + reserve > limit) throw new Error("T1 sync AI budget exhausted");
+    if (before + reserve > limit)
+      throw new Error(
+        "T1 sync AI budget exhausted. Spent " +
+          (before / 1e6).toFixed(4) +
+          " reserve " +
+          (reserve / 1e6).toFixed(4) +
+          " limit " +
+          (limit / 1e6).toFixed(4) +
+          " CNY",
+      );
     state.spent += reserve;
-    const response = await request("https://api.deepseek.com/anthropic/v1/messages", {
-      method: "POST",
-      redirect: "error",
-      signal: AbortSignal.timeout(240000),
-      headers: {
-        "x-api-key": key,
-        "anthropic-version": "2023-06-01",
-        "content-type": "application/json",
-        accept: "text/event-stream",
-      },
-      body: JSON.stringify(data),
-    });
+    const send = () =>
+      request("https://api.deepseek.com/anthropic/v1/messages", {
+        method: "POST",
+        redirect: "error",
+        signal: AbortSignal.timeout(240000),
+        headers: {
+          "x-api-key": key,
+          "anthropic-version": "2023-06-01",
+          "content-type": "application/json",
+          accept: "text/event-stream",
+        },
+        body: JSON.stringify(data),
+      });
+    let response = await send();
+    // Retry only explicit transient rejections, never an ambiguous partial stream or auth failure.
+    for (
+      let attempt = 0;
+      attempt < 2 && [429, 502, 503, 504].includes(response.status);
+      attempt++
+    ) {
+      const pause = Number(response.headers.get("retry-after") || 2 ** (attempt + 1));
+      if (!Number.isFinite(pause) || pause > 30 || pause < 0) break;
+      await response.body?.cancel();
+      await delay(pause * 1000);
+      response = await send();
+    }
     if (!response.ok) throw new Error("DeepSeek HTTP " + response.status);
     if (!response.headers.get("content-type")?.includes("text/event-stream"))
       throw new Error("Unexpected DeepSeek response");
     res.writeHead(200, { "Content-Type": "text/event-stream" });
     let input = 0,
+      cached = 0,
       output = 0,
       stop = false,
       partial = "";
@@ -71,12 +103,18 @@ export function meter({ key, token, state, limit, request = fetch }) {
       if (event.type === "message_stop") stop = true;
       const usage = event.message?.usage ?? event.usage;
       if (!usage) return;
-      const total =
-        (usage.input_tokens ?? 0) +
-        (usage.cache_read_input_tokens ?? 0) +
-        (usage.cache_creation_input_tokens ?? 0);
-      input = Math.max(input, total);
-      output = Math.max(output, usage.output_tokens ?? 0);
+      const counts = [
+        usage.input_tokens,
+        usage.cache_creation_input_tokens,
+        usage.cache_read_input_tokens,
+        usage.output_tokens,
+      ].map((n) => (n === undefined ? 0 : n));
+      if (counts.some((n) => !Number.isSafeInteger(n) || n < 0))
+        throw new Error("Invalid DeepSeek stream usage");
+      // Messages usage counters are cumulative. Cache reads are billed separately.
+      input = Math.max(input, counts[0] + counts[1]);
+      cached = Math.max(cached, counts[2]);
+      output = Math.max(output, counts[3]);
     }
     for await (const chunk of response.body) {
       const text = Buffer.from(chunk).toString("latin1");
@@ -87,9 +125,16 @@ export function meter({ key, token, state, limit, request = fetch }) {
       res.write(chunk);
     }
     parse(partial);
-    if (!stop || ![input, output].every((n) => Number.isSafeInteger(n) && n > 0))
+    if (!stop || ![input + cached, output].every((n) => Number.isSafeInteger(n) && n > 0))
       throw new Error("Missing DeepSeek stream usage");
-    state.spent = before + input * 2 + output * 8;
+    state.spent = before + input * 2 + Math.ceil(cached / 25) + output * 8;
+    if (calls % 10 === 0)
+      console.log(
+        "Headless model calls " +
+          (calls + 1) +
+          ", cumulative estimated CNY " +
+          (state.spent / 1e6).toFixed(4),
+      );
     calls++;
     if (state.spent > limit) throw new Error("T1 sync AI budget exceeded");
   }

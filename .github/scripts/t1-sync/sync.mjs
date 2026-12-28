@@ -195,7 +195,7 @@ export async function runWorkflow(command) {
       .filter((l) => /error|fail|expected|actual|apps\/|packages\/|scripts\/|\.tsx?[:(]/i.test(l))
       .map((l) => l.slice(0, 500))
       .join("\n")
-      .slice(0, 24000);
+      .slice(-24000);
     if (!diagnostic.trim()) throw new Error("No useful diagnostics for AI repair");
     if (!clean(diagnostic)) throw new Error("Sensitive diagnostic withheld");
     output("diagnostic", pack(diagnostic));
