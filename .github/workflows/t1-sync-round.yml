@@ -49,15 +49,31 @@ jobs:
         with:
           node-version: "26.15.1"
           package-manager-cache: false
+      - name: Restore encrypted merge progress
+        if: inputs.attempt == 0 && inputs.upstream != 'probe'
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/t1-merge.bin
+          key: t1-merge-v1-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: t1-merge-v1-${{ github.sha }}-
       - id: solve
         name: Resolve conflicts or repair a failed candidate
         env:
+          CHECKPOINT: ${{ runner.temp }}/t1-merge.bin
           MODEL: ${{ vars.T1_SYNC_MODEL }}
           BUDGET: ${{ vars.T1_SYNC_BUDGET_CNY }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           STATE: ${{ inputs.state }}
           DIAGNOSTIC: ${{ inputs.diagnostic }}
         run: node .github/scripts/t1-sync/sync.mjs ai
+      - name: Save encrypted merge progress
+        if: ${{ !cancelled() && steps.solve.outcome != 'skipped' && inputs.attempt == 0 && inputs.upstream != 'probe' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/t1-merge.bin
+          key: t1-merge-v1-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
 
   verify:
     needs: ai

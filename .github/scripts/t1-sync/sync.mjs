@@ -1,3 +1,4 @@
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import { assemble, marker, official, repo, sha } from "./merge.mjs";
 import { askDeepSeek, digest, checks, repairTask, pack, unpack } from "./resolve-conflicts.mjs";
@@ -278,9 +279,16 @@ export async function runWorkflow(command) {
   }
   if (command === "ai") {
     if (!ai || plan.blocked.length) throw new Error("AI disabled or blocked");
-    await solve(db, plan, state, env.DIAGNOSTIC ? unpack(env.DIAGNOSTIC) : "", options());
+    const config = options();
+    if (env.CHECKPOINT && !env.DIAGNOSTIC && plan.pending.size) {
+      config.cache = openCheckpoint(env.CHECKPOINT, config.key, head, config.log);
+    }
+    try {
+      await solve(db, plan, state, env.DIAGNOSTIC ? unpack(env.DIAGNOSTIC) : "", config);
+    } finally {
+      summary("本轮累计估算费用约 " + (state.spent / 1e6).toFixed(4) + " 元。");
+    }
     output("state", pack(state));
-    summary("本轮累计估算费用约 " + (state.spent / 1e6).toFixed(4) + " 元。");
     return;
   }
   if (!plan.tree || plan.blocked.length || plan.pending.size)
@@ -297,12 +305,49 @@ export async function runWorkflow(command) {
   await publish(db, plan, mode);
 }
 
+// GitHub caches can be restored outside the privileged job. Store only authenticated
+// ciphertext, scoped to the trusted revision and credential. Ignore stale/corrupt data.
+export function openCheckpoint(path, key, head, log) {
+  const secret = NodeCrypto.hkdfSync("sha256", key, head, "T1 merge responses v1", 32);
+  const answers = new Map();
+  if (NodeFS.existsSync(path)) {
+    try {
+      const bytes = NodeFS.readFileSync(path);
+      const decipher = NodeCrypto.createDecipheriv("aes-256-gcm", secret, bytes.subarray(0, 12));
+      decipher.setAuthTag(bytes.subarray(12, 28));
+      const payload = Buffer.concat([decipher.update(bytes.subarray(28)), decipher.final()]);
+      for (const [id, answer] of JSON.parse(payload.toString("utf8"))) answers.set(id, answer);
+    } catch {
+      answers.clear();
+      log("忽略无法验证的合并缓存。");
+    }
+  }
+  return {
+    get: (id) => answers.get(id),
+    set(id, answer) {
+      answers.set(id, answer);
+      const iv = NodeCrypto.randomBytes(12);
+      const cipher = NodeCrypto.createCipheriv("aes-256-gcm", secret, iv);
+      const ciphertext = Buffer.concat([
+        cipher.update(JSON.stringify([...answers])),
+        cipher.final(),
+      ]);
+      NodeFS.writeFileSync(path, Buffer.concat([iv, cipher.getAuthTag(), ciphertext]), {
+        mode: 0o600,
+      });
+    },
+  };
+}
+
 function options() {
   const key = env.DEEPSEEK_API_KEY;
   if (!key) throw new Error("Missing DEEPSEEK_API_KEY in t1-sync-ai");
   return {
     key,
-    log: summary,
+    log: (line) => {
+      console.log(line);
+      summary(line);
+    },
     model: env.MODEL || "deepseek-flash",
     budget: Number(env.BUDGET || 5),
   };

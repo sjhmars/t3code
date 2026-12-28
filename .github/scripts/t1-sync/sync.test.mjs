@@ -6,13 +6,14 @@ import * as NodeTest from "node:test";
 import { assemble, marker, repo } from "./merge.mjs";
 import {
   askDeepSeek,
+  digest,
   mergeCatalog,
   pack,
   unpack,
   validateAnswer,
   editable,
 } from "./resolve-conflicts.mjs";
-import { checkTests, makeCommit, modeFor, publishGit, solve } from "./sync.mjs";
+import { checkTests, makeCommit, modeFor, publishGit, openCheckpoint, solve } from "./sync.mjs";
 
 // A parent pre-commit check may run with a temporary index. Keep all fixture writes local.
 for (const name of [
@@ -300,4 +301,184 @@ NodeTest.test("no silent pass for missing or skipped suites", () => {
   NodeAssert.throws(() => checkTests(report, ["a", "b"]));
   report.testResults[0].assertionResults[0].status = "pending";
   NodeAssert.throws(() => checkTests(report, ["a"]));
+});
+
+const conflict = (size = 1) => ({
+  kind: "merge",
+  path: file,
+  blocks: Array.from({ length: size }, (_, i) => ({
+    base: "old" + i,
+    local: "ours" + i,
+    upstream: "new" + i,
+  })),
+});
+function replies(...items) {
+  const messages = [],
+    logs = [];
+  const config = {
+    key: "fake",
+    log: (line) => logs.push(line),
+    request: async (_url, opts) => {
+      const {
+        messages: [system, user],
+      } = JSON.parse(opts.body);
+      messages.push({ prompt: system.content, task: JSON.parse(user.content) });
+      const item = items.shift();
+      NodeAssert.notEqual(item, undefined, "unexpected additional call");
+      if (item instanceof Response) return item;
+      if (item instanceof Error) throw item;
+      return Response.json({
+        choices: [
+          {
+            finish_reason: "stop",
+            message: { content: typeof item === "string" ? item : JSON.stringify(item) },
+          },
+        ],
+        usage: { prompt_tokens: 100, completion_tokens: 20 },
+      });
+    },
+  };
+  return { messages, logs, config };
+}
+NodeTest.test(
+  "a fifth corrective retry can succeed and malformed calls count toward spending",
+  async () => {
+    const { messages, logs, config } = replies(
+      "   ",
+      "bad-json-secret",
+      { parts: [] },
+      { parts: ["local"], note: "extra" },
+      { parts: ["invalid"] },
+      { parts: ["upstream"] },
+    );
+    const state = fresh();
+    NodeAssert.deepEqual(await askDeepSeek(conflict(), state, config), { parts: ["upstream"] });
+    NodeAssert.equal(state.spent, 6 * 360);
+    NodeAssert.equal(messages.length, 6);
+    NodeAssert.match(messages[0].prompt, /恰好为 1/);
+    NodeAssert.match(messages[3].prompt, /expected 1 parts, received 0/);
+    NodeAssert.match(logs.join(" "), /service.ts.*attempt 3\/6.*received 0/);
+    NodeAssert.doesNotMatch(JSON.stringify([messages, logs]), /bad-json-secret/);
+  },
+);
+NodeTest.test(
+  "stop after the initial attempt and exactly five retries without resetting on split",
+  async () => {
+    for (const count of [1, 3]) {
+      const { messages, config } = replies(...Array.from({ length: 6 }, () => ({ parts: [] })));
+      await NodeAssert.rejects(askDeepSeek(conflict(count), fresh(), config), /after 5 retries/);
+      NodeAssert.equal(messages.length, 6);
+    }
+  },
+);
+NodeTest.test(
+  "multi-block retries split in original order; large files do not lose any blocks",
+  async () => {
+    const task = conflict(7);
+    const { messages, config } = replies(
+      { parts: [] },
+      { parts: ["upstream"] },
+      { parts: ["local"] },
+      { parts: [{ code: "combined\n" }] },
+      { parts: ["upstream"] },
+      { parts: ["local"] },
+      { parts: ["upstream", "local", "local"] },
+    );
+    const result = await askDeepSeek(task, fresh(), config);
+    NodeAssert.deepEqual(
+      messages.map((m) => m.task.blocks.length),
+      [4, 4, 1, 1, 1, 1, 3],
+    );
+    NodeAssert.deepEqual(validateAnswer(task, result), [
+      "ours0",
+      "combined\n",
+      "new2",
+      "ours3",
+      "new4",
+      "ours5",
+      "ours6",
+    ]);
+  },
+);
+NodeTest.test(
+  "correction is allowed for repair format, never for manual, unsafe or transport errors",
+  async () => {
+    const repair = { kind: "repair", path: file, source: "old", diagnostic: "type error" };
+    const { config } = replies({ parts: ["local"] }, { from: "old", to: "new" });
+    NodeAssert.deepEqual(await askDeepSeek(repair, fresh(), config), { from: "old", to: "new" });
+    for (const item of [
+      { manual: true },
+      { parts: [{ code: "<<<<<<< local\n" }] },
+      new Response(null, { status: 401 }),
+      new Error("network"),
+    ]) {
+      const attempt = replies(item);
+      await NodeAssert.rejects(
+        askDeepSeek(conflict(), fresh(), attempt.config),
+        /manual review|Unsafe|HTTP 401|network/,
+      );
+      NodeAssert.equal(attempt.messages.length, 1);
+    }
+    const over = replies(Response.json({ choices: [{ finish_reason: "length" }] }));
+    const state = fresh();
+    await NodeAssert.rejects(
+      askDeepSeek(conflict(), state, { ...over.config, budget: 0.11 }),
+      /budget/,
+    );
+    NodeAssert.equal(over.messages.length, 1);
+    NodeAssert.ok(state.spent > 0);
+  },
+);
+NodeTest.test(
+  "a failed batch resumes only authenticated matches and never caches malformed results",
+  async (t) => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sync-resume-"));
+    t.after(() => NodeFS.rmSync(dir, { recursive: true, force: true }));
+    const path = NodePath.join(dir, "cache");
+    const restore = (key = "fake", head = "head") => openCheckpoint(path, key, head, () => {});
+    const first = conflict(),
+      second = { ...conflict(), path: "apps/web/src/a.ts" };
+    const plan = {
+      pending: new Map([
+        ["a", first],
+        ["b", second],
+      ]),
+    };
+    const success = { parts: [{ code: "preserved text" }] };
+    const failed = replies(success, ...Array.from({ length: 6 }, () => ({ parts: [] })));
+    await NodeAssert.rejects(
+      solve(null, plan, fresh(), "", { ...failed.config, cache: restore() }),
+      /after 5 retries/,
+    );
+    NodeAssert.ok(!NodeFS.readFileSync(path).includes("preserved text"));
+    const id = digest(first);
+    NodeAssert.equal(restore("changed").get(id), undefined);
+    NodeAssert.equal(restore("fake", "other").get(id), undefined);
+    NodeAssert.equal(restore().get(digest(second)), undefined);
+    const next = replies({ parts: ["upstream"] });
+    const state = fresh();
+    await solve(null, plan, state, "", { ...next.config, cache: restore() });
+    NodeAssert.equal(next.messages.length, 1);
+    NodeAssert.equal(next.messages[0].task.path, second.path);
+    NodeAssert.deepEqual(state.answers.a, success);
+    NodeAssert.equal(state.spent, 360);
+    NodeFS.appendFileSync(path, "corrupt");
+    NodeAssert.equal(restore().get(id), undefined);
+  },
+);
+NodeTest.test("resume a partially split file without regenerating successful blocks", async () => {
+  const task = conflict(3);
+  const cache = new Map();
+  const bad = { parts: [] };
+  const partial = replies(bad, bad, { parts: ["local"] }, bad, bad, bad);
+  await NodeAssert.rejects(askDeepSeek(task, fresh(), { ...partial.config, cache }), /5 retries/);
+  const resume = replies({ parts: ["upstream"] }, { parts: ["local"] });
+  const answer = await askDeepSeek(task, fresh(), { ...resume.config, cache });
+  NodeAssert.deepEqual(answer.parts, ["local", "upstream", "local"]);
+  NodeAssert.deepEqual(
+    resume.messages.map((m) => m.task.blocks[0].local),
+    ["ours1", "ours2"],
+  );
+  const cached = await askDeepSeek(task, fresh(), { ...replies().config, cache });
+  NodeAssert.deepEqual(cached, answer);
 });
