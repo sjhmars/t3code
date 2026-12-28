@@ -59,7 +59,7 @@ export function diagnostics(files, parser, ts) {
 
 function parsers() {
   const requireTool = NodeModule.createRequire(NodePath.join(process.env.TOOL_DIR, "package.json"));
-  return [requireTool("@babel/parser"), requireTool("typescript")];
+  return [requireTool("@babel/parser"), requireTool("typescript"), requireTool("oxfmt").format];
 }
 
 // Materialize text only, never a Git directory or a candidate-supplied agent profile.
@@ -179,6 +179,19 @@ export async function repair(
         if (Buffer.byteLength(JSON.stringify(next)) > 16000000)
           throw new Error("Candidate changes too large");
         feedback = issues(plan, next, tools);
+        // Only normalize the agent's edits, before hashing, testing or auditing the tree.
+        if (!feedback && tools[2]) {
+          for (const [path, source] of Object.entries(next)) {
+            if (source === null || source === initial[path]) continue;
+            const formatted = await tools[2](path, source);
+            if (formatted.errors.length) {
+              feedback = path + " could not be formatted";
+              break;
+            }
+            next[path] = formatted.code;
+          }
+          if (!feedback) feedback = issues(plan, next, tools);
+        }
         if (!feedback && digest(initial) === digest(next))
           feedback = "No code changes made. " + diagnostic;
         if (!feedback) {

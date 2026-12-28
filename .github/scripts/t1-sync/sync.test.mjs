@@ -136,7 +136,10 @@ NodeTest.test(
           } else NodeFS.writeFileSync(NodePath.join(root, "work", extra), "ours");
           return "ok";
         }),
-      testTools,
+      [
+        ...testTools,
+        async (path, source) => ({ code: path === extra ? source + ";\n" : source, errors: [] }),
+      ],
     );
     NodeAssert.equal(calls, 2);
     NodeAssert.equal(state.repairs, 1);
@@ -145,7 +148,7 @@ NodeTest.test(
     const next = f.build(state);
     NodeAssert.ok(next.tree);
     NodeAssert.equal(f.db.tree(next.tree).has(trace), false);
-    NodeAssert.equal(f.git(["show", next.tree + ":" + extra]), "ours");
+    NodeAssert.equal(f.db.blob(f.db.tree(next.tree).get(extra).id), "ours;\n");
     NodeAssert.equal(f.git(["show", next.tree + ":" + file]), "new");
   },
 );

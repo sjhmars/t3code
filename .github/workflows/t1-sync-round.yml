@@ -118,6 +118,11 @@ jobs:
         with:
           node-version: "26.15.1"
           package-manager-cache: false
+      - name: Prepare Linux desktop build dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends libsecret-1-dev pkg-config build-essential
+          pkg-config --exists libsecret-1
       - uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1.15.0
         with:
           node-version-file: package.json
