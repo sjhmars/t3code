@@ -1,11 +1,12 @@
 import * as NodeAssert from "node:assert/strict";
+import * as NodeHttp from "node:http";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeTest from "node:test";
 import { assemble, marker, repo } from "./merge.mjs";
 import { mergeCatalog, editable, pack, unpack } from "./resolve-conflicts.mjs";
-import { checkTests, makeCommit, modeFor, publishGit } from "./sync.mjs";
+import { checkTests, makeCommit, modeFor, replayTarget, publishGit } from "./sync.mjs";
 import { audit, repair } from "./candidate.mjs";
 import { meter } from "./meter.mjs";
 import { completed } from "./headless.mjs";
@@ -75,6 +76,12 @@ NodeTest.test(
   "deterministic single-parent sync, publish to local remote, no duplicate, stale run refused",
   (t) => {
     const f = fixture(t, { old: "old" }, { t1: "mine" }, { new: "new", old: null });
+    NodeAssert.equal(replayTarget(f.db, f.u, f.b, "workflow_dispatch", "dry-run", false), f.b);
+    for (const mode of ["auto", "review"])
+      NodeAssert.throws(() => replayTarget(f.db, f.u, f.b, "workflow_dispatch", mode, false));
+    NodeAssert.throws(() => replayTarget(f.db, f.u, f.b, "schedule", "dry-run", false));
+    NodeAssert.throws(() => replayTarget(f.db, f.u, f.h, "workflow_dispatch", "dry-run", false));
+    NodeAssert.throws(() => replayTarget(f.db, f.u, "HEAD", "workflow_dispatch", "dry-run", false));
     const plan = f.build();
     NodeAssert.equal(plan.review.size, 0);
     const commit = makeCommit(f.db, plan);
@@ -334,22 +341,34 @@ NodeTest.test("gateway enforces model, cost, usage and credential boundaries", a
     });
     await gateway.listen({ host: "127.0.0.1", port: 0 });
     try {
-      const res = await fetch(
-        "http://127.0.0.1:" + gateway.server.address().port + "/anthropic/v1/messages",
-        {
-          method: "POST",
-          headers: {
-            "x-api-key": mode === "wrong-key" ? "invalid" : "temporary",
-            authorization: "private",
+      // Match the socket bridge's HTTP client. Fetch blocks some ephemeral test ports.
+      await new Promise((resolve, reject) => {
+        const req = NodeHttp.request(
+          {
+            host: "127.0.0.1",
+            port: gateway.server.address().port,
+            path: "/anthropic/v1/messages",
+            method: "POST",
+            headers: {
+              "x-api-key": mode === "wrong-key" ? "invalid" : "temporary",
+              authorization: "private",
+            },
           },
-          body: JSON.stringify({
+          (res) => {
+            res.once("error", reject);
+            res.once("end", resolve);
+            res.resume();
+          },
+        );
+        req.once("error", reject);
+        req.end(
+          JSON.stringify({
             model: mode === "wrong-model" ? "other" : "deepseek-flash",
             stream: true,
             max_tokens: 500,
           }),
-        },
-      );
-      await res.text();
+        );
+      });
       if (mode === "ok" || mode === "retry") {
         gateway.check();
         NodeAssert.equal(state.spent, 281);

@@ -20,6 +20,14 @@ export function modeFor(setting, request) {
 }
 const display = (file) => file.replace(/[^a-zA-Z0-9 ._/-]/g, "?").slice(0, 210);
 
+export function replayTarget(db, tip, request, event, mode, probe) {
+  if (!request) return tip;
+  if (event !== "workflow_dispatch" || mode !== "dry-run" || probe || !sha.test(request))
+    throw new Error("Replay requires a full upstream SHA in a manual non-probe dry-run");
+  db.git(["merge-base", "--is-ancestor", request, tip]);
+  return request;
+}
+
 function report(plan, mode) {
   summary("## T1 上游同步 · " + mode);
   summary("- T1 起点 `" + plan.head + "`");
@@ -232,6 +240,8 @@ export async function runWorkflow(command) {
   }
   const probing = env.PROBE === "true" && !scheduled;
   if (probing) {
+    if (env.REPLAY_UPSTREAM)
+      throw new Error("A synthetic probe cannot replay an upstream revision");
     if (!ai || mode !== "dry-run") throw new Error("Probe requires explicit dry-run AI permission");
     if (command === "plan") {
       output("upstream", "probe");
@@ -252,7 +262,12 @@ export async function runWorkflow(command) {
     official,
     planning ? "refs/heads/main" : env.UPSTREAM,
   ]);
-  const upstream = db.git(["rev-parse", "FETCH_HEAD"]);
+  const tip = db.git(["rev-parse", "FETCH_HEAD"]);
+  const upstream = planning
+    ? replayTarget(db, tip, env.REPLAY_UPSTREAM, env.GITHUB_EVENT_NAME, env.REQUESTED_MODE, probing)
+    : tip;
+  if (planning && env.REPLAY_UPSTREAM)
+    summary("历史预演，仅验证指定提交。最新上游为 " + tip + "。");
   if (!sha.test(upstream) || (!planning && upstream !== env.UPSTREAM))
     throw new Error("Wrong upstream");
   const stateFile = NodePath.join(env.RUNNER_TEMP, "state.json");
@@ -272,7 +287,10 @@ export async function runWorkflow(command) {
     if (plan.base === upstream) return;
     if (plan.blocked.length || (plan.pending.size && !ai)) {
       summary("本轮不写入，需人工处理或开启 AI。");
-      if (mode !== "dry-run") throw new Error("Manual intervention required");
+      for (const item of plan.blocked.slice(0, 30))
+        console.error("Blocked: " + display(item.path) + " - " + item.reason);
+      if (plan.blocked.length || mode !== "dry-run" || env.ALLOW_DRY_AI === "true")
+        throw new Error("Manual intervention required. No candidate was verified or published");
       console.log("::warning::Manual conflicts remain. See summary.");
       return;
     }

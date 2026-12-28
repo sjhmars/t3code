@@ -10,6 +10,10 @@ on:
         type: choice
         default: dry-run
         options: [dry-run, review, auto]
+      replay_upstream:
+        description: "Optional full upstream SHA for a dry-run replay only"
+        type: string
+        required: false
       allow_dry_ai:
         description: "Allow DeepSeek calls in this dry run"
         type: boolean
@@ -57,6 +61,8 @@ jobs:
       - name: Test sync policy offline
         run: node --test .github/scripts/t1-sync/sync.test.mjs
       - id: plan
+        env:
+          REPLAY_UPSTREAM: ${{ inputs.replay_upstream }}
         run: node .github/scripts/t1-sync/sync.mjs plan
 
   round0:
