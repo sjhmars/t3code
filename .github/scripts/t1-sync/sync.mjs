@@ -305,8 +305,10 @@ export async function runWorkflow(command) {
     try {
       await repair(db, plan, state, summary, env.DIAGNOSTIC ? unpack(env.DIAGNOSTIC) : "");
       const next = assemble(db, head, upstream, state);
-      if (!next.tree || next.blocked.length || next.pending.size)
-        throw new Error("Unresolved candidate");
+      for (const item of next.blocked.slice(0, 30))
+        summary("- " + display(item.path) + " · " + item.reason);
+      if (next.blocked.length) throw new Error("Blocked candidate: " + next.blocked[0].reason);
+      if (!next.tree || next.pending.size) throw new Error("Unresolved candidate");
       NodeFS.writeFileSync(stateFile, JSON.stringify(state));
       output("state", digest(state));
       output("remaining", String(state.repairs < 5));

@@ -123,6 +123,13 @@ function mergeFile(db, dir, path, files, pending) {
 }
 
 function validate(db, base, target, output, policy) {
+  // A provider can rename the label to satisfy an upstream search assertion while
+  // still restoring the disabled setting. Check the final registry, including clean merges.
+  const registry = "apps/web/src/components/settings/settingsSearch.ts";
+  const source = target.get(registry);
+  if (regular(source) && /["'\x60]git-fetch-interval["'\x60]/.test(db.blob(source.id))) {
+    output.block(registry, "T1 forbids restoring the git-fetch-interval search entry");
+  }
   for (const file of policy.tests) {
     if (!regular(target.get(file))) output.block(file, "required test missing");
     else if (!same(base.get(file), target.get(file))) output.review.add(file);

@@ -178,6 +178,22 @@ NodeTest.test("no file-count ceiling and no model access to rules, tests or secr
   ])
     NodeAssert.equal(editable(name), false, name);
 });
+NodeTest.test(
+  "renaming the disabled Git interval entry cannot satisfy the T1 search policy",
+  (t) => {
+    const registry = "apps/web/src/components/settings/settingsSearch.ts";
+    const baseline = { [registry]: 'export const rows = ["keep-awake-while-agents-work"];' };
+    const disguised = {
+      [registry]: 'export const rows = [{id: "git-fetch-interval", title: "Repository sync"}];',
+    };
+    const f = fixture(t, baseline, baseline, disguised);
+    const blocked = f.build();
+    NodeAssert.match(blocked.blocked[0].reason, /git-fetch-interval/);
+    NodeAssert.throws(() => makeCommit(f.db, blocked));
+    NodeAssert.equal(f.build({ files: baseline }).blocked.length, 0);
+    NodeAssert.equal(f.build({ files: disguised }).blocked.length, 1);
+  },
+);
 NodeTest.test("control changes and credential-shaped conflicts block the batch", (t) => {
   const f = fixture(
     t,
