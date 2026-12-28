@@ -67,6 +67,11 @@ import { AddProviderInstanceWizardSteps } from "./AddProviderInstanceWizardSteps
 import { AcpRegistrySearchStep, useAcpRegistrySearch } from "./AcpRegistrySearchStep";
 import { ProviderWizardAuthenticationStep } from "./ProviderWizardAuthenticationStep";
 import { AddManagedCodexAccountDialog } from "./CodexSetupSection";
+import { managedDshInstanceConfig } from "@t3tools/client-runtime/dsh-harness";
+import { DshSetupSection } from "./DshSetupSection";
+import { isLocalConnection } from "./providerSignInRouting";
+import { usePreparedConnection } from "../../state/session";
+import * as Option from "effect/Option";
 import { MultipleAccountsNote } from "./MultipleAccountsNote";
 import { ProviderEnvironmentSection } from "./ProviderInstanceCard";
 import { useSecretSources } from "./SecretSourceInput";
@@ -184,6 +189,7 @@ export function AddProviderInstanceDialog({
     ReadonlyArray<ProviderInstanceEnvironmentVariable>
   >([]);
   const [isManualAcpConfiguration, setIsManualAcpConfiguration] = useState(false);
+  const [isDshWizard, setIsDshWizard] = useState(false);
   const [showMoreProviders, setShowMoreProviders] = useState(initialShowMoreProviders);
   const [configByDriver, setConfigByDriver] = useState<Record<string, Record<string, unknown>>>({});
   const [hasAttemptedSubmit, setHasAttemptedSubmit] = useState(false);
@@ -198,6 +204,7 @@ export function AddProviderInstanceDialog({
     !createdInstanceId &&
     !addingChatGptAccount &&
     wizardStep === 0 &&
+    !isDshWizard &&
     !(isAcpRegistry && isManualAcpConfiguration);
   // Searches while Show more is closed, so the fold opens on results.
   const registry = useAcpRegistrySearch(environmentId, showRegistrySearch);
@@ -216,20 +223,30 @@ export function AddProviderInstanceDialog({
   const previewLabel = label.trim() || gt`${{ provider: driverOption.label }} Workspace`;
 
   const configDraft = configByDriver[driver] ?? EMPTY_CONFIG_DRAFT;
-  const isLocalAcp = isAcpRegistry && isManualAcpConfiguration && configDraft.source === "local";
+  const isLocalAcp =
+    isAcpRegistry && isManualAcpConfiguration && !isDshWizard && configDraft.source === "local";
   const localCommandPath =
     typeof configDraft.commandPath === "string" ? configDraft.commandPath.trim() : "";
   const manualAgentId = typeof configDraft.agentId === "string" ? configDraft.agentId.trim() : "";
-  const acpSelectionError = isLocalAcp
-    ? localCommandPath.length > 0
+  const localConnection = isLocalConnection(Option.getOrNull(usePreparedConnection(environmentId)));
+  const acpSelectionError = isDshWizard
+    ? localConnection
       ? null
-      : gt`Executable is required.`
-    : selectedAcp !== null || (isManualAcpConfiguration && manualAgentId.length > 0)
-      ? null
-      : gt`Select an ACP or configure one manually.`;
+      : gt`Install and sign in on the computer that runs this environment.`
+    : isLocalAcp
+      ? localCommandPath.length > 0
+        ? null
+        : gt`Executable is required.`
+      : selectedAcp !== null || (isManualAcpConfiguration && manualAgentId.length > 0)
+        ? null
+        : gt`Select an ACP or configure one manually.`;
   const wizardStepSummaries = isAcpRegistry
     ? ([
-        isLocalAcp ? gt`Local ACP command` : (selectedAcp?.name ?? (manualAgentId || null)),
+        isDshWizard
+          ? gt`DeepSeek Harness`
+          : isLocalAcp
+            ? gt`Local ACP command`
+            : (selectedAcp?.name ?? (manualAgentId || null)),
         previewLabel,
         null,
       ] as const)
@@ -248,6 +265,7 @@ export function AddProviderInstanceDialog({
   const selectDriver = (value: string) => {
     setDriver(ProviderDriverKind.make(value));
     setIsManualAcpConfiguration(false);
+    setIsDshWizard(false);
     setHasAttemptedSubmit(false);
   };
   const setIdentityDraft = (update: Partial<ProviderIdentityDraft>) => {
@@ -262,7 +280,13 @@ export function AddProviderInstanceDialog({
     if (navigation.kind === "blocked") {
       setHasAttemptedSubmit(true);
     }
-    if (isAcpRegistry && !isLocalAcp && navigation.kind === "navigate" && navigation.step === 2) {
+    if (
+      isAcpRegistry &&
+      !isLocalAcp &&
+      !isDshWizard &&
+      navigation.kind === "navigate" &&
+      navigation.step === 2
+    ) {
       void handleSave();
       return;
     }
@@ -386,7 +410,7 @@ export function AddProviderInstanceDialog({
       return;
     }
     onCreated?.(brandedId, driver);
-    if (signIn || (isAcpRegistry && !isLocalAcp)) {
+    if (signIn || isDshWizard || (isAcpRegistry && !isLocalAcp)) {
       setCreatedInstanceId(brandedId);
       setIsSaving(false);
       setWizardStep(2);
@@ -451,12 +475,21 @@ export function AddProviderInstanceDialog({
         </WizardHeader>
 
         {createdInstanceId ? (
-          <ProviderWizardAuthenticationStep
-            environmentId={environmentId}
-            environmentLabel={environmentLabel}
-            instanceId={createdInstanceId}
-            onFinish={() => onOpenChange(false)}
-          />
+          isDshWizard ? (
+            <div className="grid gap-3 p-4">
+              <DshSetupSection environmentId={environmentId} instanceId={createdInstanceId} />
+              <Button size="sm" onClick={() => onOpenChange(false)}>
+                <T>Done</T>
+              </Button>
+            </div>
+          ) : (
+            <ProviderWizardAuthenticationStep
+              environmentId={environmentId}
+              environmentLabel={environmentLabel}
+              instanceId={createdInstanceId}
+              onFinish={() => onOpenChange(false)}
+            />
+          )
         ) : (
           <>
             <WizardPanel className={cn(isAcpRegistry && wizardStep === identityStep && "min-h-72")}>
@@ -484,6 +517,30 @@ export function AddProviderInstanceDialog({
                     <T>Connect a ChatGPT account instead</T>
                   </Button>
                 ) : null}
+                <Button
+                  variant="ghost-muted"
+                  size="xs"
+                  className="w-fit"
+                  onClick={() => {
+                    setDriver(ACP_REGISTRY_DRIVER_KIND);
+                    setSelectedAcp(null);
+                    setIsManualAcpConfiguration(false);
+                    setIsDshWizard(true);
+                    setConfigByDriver((existing) => ({
+                      ...existing,
+                      [ACP_REGISTRY_DRIVER_KIND]: managedDshInstanceConfig(),
+                    }));
+                    setIdentityByDriver((existing) =>
+                      updateProviderIdentityDraft(existing, ACP_REGISTRY_DRIVER_KIND, {
+                        label: gt`DeepSeek Harness`,
+                        instanceIdOverride: null,
+                      }),
+                    );
+                    setWizardStep(1);
+                  }}
+                >
+                  <T>Add DeepSeek Harness</T>
+                </Button>
               </div>
 
               {wizardStep === 0 && (moreDriverOptions.length > 0 || acpRegistryAllowed) ? (
@@ -772,7 +829,7 @@ export function AddProviderInstanceDialog({
                 >
                   {isSaving
                     ? gt`Adding...`
-                    : isAcpRegistry && !isLocalAcp
+                    : isAcpRegistry && !isLocalAcp && !isDshWizard
                       ? gt`Continue to sign-in`
                       : gt`Add instance`}
                 </Button>

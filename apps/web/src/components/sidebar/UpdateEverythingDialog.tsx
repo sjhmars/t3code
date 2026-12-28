@@ -209,7 +209,7 @@ function UpdateEverythingDialogContent({
                   <span role="columnheader">
                     <T>Machine</T>
                   </span>
-                  <span role="columnheader">T3 Code</span>
+                  <span role="columnheader">T1</span>
                   <span role="columnheader">
                     <T>Providers</T>
                   </span>

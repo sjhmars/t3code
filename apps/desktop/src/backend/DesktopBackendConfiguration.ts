@@ -533,6 +533,7 @@ const buildObservabilityFragment = (observabilitySettings: BackendObservabilityS
 const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolvePrimary")(
   function* (
     input: SharedBootstrapInput & {
+      readonly t1DesktopCapability?: string;
       readonly resourceMonitorPath: Option.Option<string>;
       readonly cliPath: Option.Option<string>;
       readonly shellEnvironmentPrepared: boolean;
@@ -560,6 +561,9 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
       tailscaleServeEnabled: backendExposure.tailscaleServeEnabled,
       tailscaleServePort: backendExposure.tailscaleServePort,
       desktopTelemetryFd: 4,
+      ...(input.t1DesktopCapability === undefined
+        ? {}
+        : { t1DesktopCapability: input.t1DesktopCapability }),
       desktopTelemetryControlFd: 5,
       desktopAppUpdate: input.desktopAppUpdate,
       desktopBrowserFd: 6,
@@ -584,6 +588,7 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
       cwd: environment.backendCwd,
       env: {
         ...backendChildEnvPatch(),
+        T3CODE_HOME: environment.isPackaged ? environment.baseDir : hostEnv.T3CODE_HOME,
         __COMPAT_LAYER: withoutWindowsDetectorLayers(hostEnv.__COMPAT_LAYER),
         ELECTRON_RUN_AS_NODE: "1",
         T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING: "1",
@@ -911,6 +916,9 @@ export const make = Effect.gen(function* () {
       cliPath,
       shellEnvironmentPrepared,
       desktopAppUpdate: yield* Ref.get(desktopState.canInstallUpdates),
+      ...(environment.platform === "win32" && environment.processArch === "x64"
+        ? { t1DesktopCapability: Hex.encode(yield* random.randomBytes(32)) }
+        : {}),
     }).pipe(
       Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
       Effect.provideService(DesktopServerExposure.DesktopServerExposure, serverExposure),

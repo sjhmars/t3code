@@ -86,7 +86,7 @@ import {
   ProjectMutationError,
 } from "@t3tools/contracts/project";
 import { ProviderUploadFeedbackError } from "@t3tools/contracts/provider";
-import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { ProviderSetupError } from "@t3tools/contracts/providerSetup";
 import type { UsageLimitSourceSnapshot } from "@t3tools/contracts/providerUsageLimits";
 import type { PullRequestRef } from "@t3tools/contracts/pullRequest";
@@ -116,6 +116,7 @@ import {
   diffServerSettingsWire,
   encodeSparseServerSettings,
   type ServerSettings as ContractServerSettings,
+  ServerSettingsError,
 } from "@t3tools/contracts/settings";
 import type { TerminalMetadataStreamEvent } from "@t3tools/contracts/terminal";
 import { OrchestrationSearchThreadsError } from "@t3tools/contracts/threadSearch";
@@ -256,6 +257,7 @@ import * as AcpRegistryRuntimeCoordinator from "@t3tools/provider-acp-registry/s
 import * as ProviderMaintenanceRunner from "./provider/providerMaintenanceRunner.ts";
 import * as ProviderAuthService from "./provider/ProviderAuthService.ts";
 import * as ProviderInstallation from "./provider/providerInstallation.ts";
+import * as DshHarness from "./provider/dsh/DshHarness.ts";
 import * as ServerSelfUpdate from "./cloud/selfUpdate.ts";
 import * as NpmRelease from "./cloud/npmRelease.ts";
 import * as ServerLifecycleEvents from "./serverLifecycleEvents.ts";
@@ -348,7 +350,11 @@ import * as VcsProjectConfig from "./vcs/VcsProjectConfig.ts";
 import * as PairingGrantStore from "./auth/PairingGrantStore.ts";
 import * as SessionStore from "./auth/SessionStore.ts";
 import { failEnvironmentAuthInvalid, failEnvironmentInternal } from "./auth/http.ts";
-import { isDirectRouteRequest, isTailscalePeerRequest } from "./auth/utils.ts";
+import {
+  isDirectRouteRequest,
+  isTailscalePeerRequest,
+  isTrustedLocalManageRequest,
+} from "./auth/utils.ts";
 import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
 import { isNetworkPath } from "@t3tools/shared/path";
 import * as RelayClient from "@t3tools/shared/relayClient";
@@ -2218,10 +2224,16 @@ export const layerServerConfigWsRpc = (options: {
   readonly settingsClient: ServerSettings.SettingsClient;
   /** A direct connection can upload files above the usual limit. */
   readonly directFileAttachments?: ExecutionEnvironmentCapabilities["fileAttachments"] | undefined;
+  readonly localManage?: boolean;
 }) =>
   ServerConfigWsRpcGroup.toLayer(
     Effect.gen(function* () {
-      const { currentSession, settingsClient, directFileAttachments } = options;
+      const {
+        currentSession,
+        settingsClient,
+        directFileAttachments,
+        localManage = false,
+      } = options;
       const checkpointStore = yield* CheckpointStore.CheckpointStore;
       const connectionScope = yield* Effect.scope;
       const keybindings = yield* Keybindings.Keybindings;
@@ -2232,6 +2244,7 @@ export const layerServerConfigWsRpc = (options: {
       const directEndpoints = yield* DirectEndpoints.DirectEndpoints;
       const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
       const providerInstances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
+      const dshHarness = yield* DshHarness.DshHarness;
       const usageLimitSources = yield* UsageLimitSources.UsageLimitSources;
       const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
       const config = yield* ServerConfig.ServerConfig;
@@ -2443,9 +2456,60 @@ export const layerServerConfigWsRpc = (options: {
                 )
               : undefined;
             const nextPatch = { ...patch, ...(deviceHosts ? { deviceHosts } : {}) };
-            const settings = yield* providerInstanceMutation === undefined
+            if (providerInstanceMutation !== undefined) {
+              const claimsManaged =
+                providerInstanceMutation.operation !== "remove" &&
+                (
+                  providerInstanceMutation.instance.config as
+                    | { managedHarness?: unknown }
+                    | undefined
+                )?.managedHarness === "dsh";
+              const managed = yield* dshHarness.isManaged(providerInstanceMutation.instanceId).pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new ServerSettingsError({
+                      settingsPath: "providerInstances",
+                      operation: "write-file",
+                      cause,
+                    }),
+                ),
+              );
+              if ((claimsManaged || managed) && localManage !== true) {
+                return yield* new ServerSettingsError({
+                  settingsPath: "providerInstances",
+                  operation: "write-file",
+                  cause: new Error("DeepSeek Harness can only be managed on this computer."),
+                });
+              }
+            }
+            const guardedMutation =
+              providerInstanceMutation === undefined
+                ? undefined
+                : yield* dshHarness.guardMutation(providerInstanceMutation).pipe(
+                    Effect.mapError(
+                      (cause) =>
+                        new ServerSettingsError({
+                          settingsPath: "providerInstances",
+                          operation: "write-file",
+                          cause,
+                        }),
+                    ),
+                  );
+            const settings = yield* guardedMutation === undefined
               ? serverSettings.updateSettings(nextPatch)
-              : serverSettings.updateProviderInstance(providerInstanceMutation, nextPatch);
+              : serverSettings.updateProviderInstance(guardedMutation, nextPatch);
+            if (guardedMutation?.operation === "remove") {
+              yield* dshHarness.removeInstanceData(guardedMutation.instanceId).pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new ServerSettingsError({
+                      settingsPath: "providerInstances",
+                      operation: "write-file",
+                      cause,
+                    }),
+                ),
+              );
+            }
             const redacted = ServerSettings.redactServerSettingsForClient(settings, settingsClient);
             return sparseResult === true &&
               settingsDefaultsDigest === SERVER_SETTINGS_DEFAULTS_DIGEST
@@ -3321,12 +3385,14 @@ const layerWsRpc = (
   settingsClient: ServerSettings.SettingsClient,
   /** A direct connection can upload files above the usual limit. */
   directFileAttachments?: ExecutionEnvironmentCapabilities["fileAttachments"],
+  localManage?: boolean,
 ) =>
   Layer.mergeAll(
     layerServerConfigWsRpc({
       currentSession,
       settingsClient,
       directFileAttachments,
+      ...(localManage === undefined ? {} : { localManage }),
     }),
     layerServerLifecycleAndTelemetryWsRpc(currentSession.sessionId),
     layerAuthAccessWsRpc(currentSession.sessionId),
@@ -3422,6 +3488,7 @@ const layerWsRpc = (
           yield* ProviderMaintenanceRunner.ProviderMaintenanceRunner;
         const providerAuth = yield* ProviderAuthService.ProviderAuthService;
         const providerInstallation = yield* ProviderInstallation.ProviderInstallation;
+        const dshHarness = yield* DshHarness.DshHarness;
         const serverSelfUpdate = yield* ServerSelfUpdate.ServerSelfUpdate;
         const npmRelease = yield* NpmRelease.NpmRelease;
         const config = yield* ServerConfig.ServerConfig;
@@ -3606,6 +3673,7 @@ const layerWsRpc = (
           return yield* mutateProjectWithClone(projectService, projectCloneTracker, mutation);
         });
 
+        const isProviderSetupError = Schema.is(ProviderSetupError);
         const handlers = RemainingWsRpcGroup.of({
           [WS_METHODS.issuesList]: (input) => issues.list(input),
           [WS_METHODS.issuesSummaries]: (input) => issues.summaries(input),
@@ -4229,6 +4297,253 @@ const layerWsRpc = (
           [WS_METHODS.providerInstallCancel]: (input) => providerInstallation.cancel(input),
           [WS_METHODS.providerInstallSubscribe]: (input) => providerInstallation.subscribe(input),
           [WS_METHODS.providerInstallRemove]: (input) => providerInstallation.remove(input),
+          [WS_METHODS.providerDshStatus]: () =>
+            dshHarness.status.pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ProviderSetupError({
+                    instanceId: ProviderInstanceId.make("dsh"),
+                    operation: "status",
+                    detail: "Could not read DeepSeek Harness status.",
+                    cause,
+                  }),
+              ),
+            ),
+          [WS_METHODS.providerDshInstallStart]: () =>
+            localManage !== true
+              ? Effect.fail(
+                  new ProviderSetupError({
+                    instanceId: ProviderInstanceId.make("dsh"),
+                    operation: "install",
+                    detail: "DeepSeek Harness can only be managed on this computer.",
+                  }),
+                )
+              : dshHarness.installation.start.pipe(
+                  Effect.tap(() => providerRegistry.refresh()),
+                  Effect.mapError(
+                    (cause) =>
+                      new ProviderSetupError({
+                        instanceId: ProviderInstanceId.make("dsh"),
+                        operation: "install",
+                        detail:
+                          "detail" in cause
+                            ? cause.detail
+                            : "DeepSeek Harness installation failed.",
+                        cause,
+                      }),
+                  ),
+                ),
+          [WS_METHODS.providerDshInstallCancel]: (input) =>
+            localManage !== true
+              ? Effect.fail(
+                  new ProviderSetupError({
+                    instanceId: ProviderInstanceId.make("dsh"),
+                    operation: "install-cancel",
+                    detail: "DeepSeek Harness can only be managed on this computer.",
+                  }),
+                )
+              : dshHarness.installation.cancel(input.operationId).pipe(
+                  Effect.mapError(
+                    (cause) =>
+                      new ProviderSetupError({
+                        instanceId: ProviderInstanceId.make("dsh"),
+                        operation: "install-cancel",
+                        detail:
+                          "detail" in cause
+                            ? cause.detail
+                            : "DeepSeek Harness installation failed.",
+                        cause,
+                      }),
+                  ),
+                ),
+          [WS_METHODS.providerDshInstallSubscribe]: () => dshHarness.installation.changes,
+          [WS_METHODS.providerDshInstallRollback]: () =>
+            localManage !== true
+              ? Effect.fail(
+                  new ProviderSetupError({
+                    instanceId: ProviderInstanceId.make("dsh"),
+                    operation: "install-rollback",
+                    detail: "DeepSeek Harness can only be managed on this computer.",
+                  }),
+                )
+              : dshHarness.installation.rollback.pipe(
+                  Effect.tap(() => providerRegistry.refresh()),
+                  Effect.mapError(
+                    (cause) =>
+                      new ProviderSetupError({
+                        instanceId: ProviderInstanceId.make("dsh"),
+                        operation: "install-rollback",
+                        detail:
+                          "detail" in cause ? cause.detail : "DeepSeek Harness rollback failed.",
+                        cause,
+                      }),
+                  ),
+                ),
+          [WS_METHODS.providerDshBind]: (input) =>
+            localManage !== true
+              ? Effect.fail(
+                  new ProviderSetupError({
+                    instanceId: input.instanceId,
+                    operation: "bind",
+                    detail: "DeepSeek Harness can only be managed on this computer.",
+                  }),
+                )
+              : dshHarness.bind(input.instanceId, input.authMode).pipe(
+                  Effect.tap(() => providerRegistry.refreshInstance(input.instanceId)),
+                  Effect.andThen(dshHarness.status),
+                  Effect.mapError((cause) =>
+                    isProviderSetupError(cause)
+                      ? cause
+                      : new ProviderSetupError({
+                          instanceId: input.instanceId,
+                          operation: "bind",
+                          detail: "Could not bind the DeepSeek Harness instance.",
+                          cause,
+                        }),
+                  ),
+                ),
+          [WS_METHODS.providerDshPrepareApiKey]: (input) =>
+            localManage !== true
+              ? Effect.fail(
+                  new ProviderSetupError({
+                    instanceId: input.instanceId,
+                    operation: "prepare-api-key",
+                    detail: "DeepSeek Harness can only be managed on this computer.",
+                  }),
+                )
+              : dshHarness.prepareApiKey(input.instanceId).pipe(
+                  Effect.tap(() => providerRegistry.refreshInstance(input.instanceId)),
+                  Effect.andThen(dshHarness.status),
+                  Effect.mapError((cause) =>
+                    isProviderSetupError(cause)
+                      ? cause
+                      : new ProviderSetupError({
+                          instanceId: input.instanceId,
+                          operation: "prepare-api-key",
+                          detail: "Could not prepare the DeepSeek Harness API key.",
+                          cause,
+                        }),
+                  ),
+                ),
+          [WS_METHODS.providerDshSetApiKey]: (input) =>
+            localManage !== true
+              ? Effect.fail(
+                  new ProviderSetupError({
+                    instanceId: input.instanceId,
+                    operation: "set-api-key",
+                    detail: "DeepSeek Harness can only be managed on this computer.",
+                  }),
+                )
+              : dshHarness.setApiKey(input.instanceId, input.apiKey).pipe(
+                  Effect.tap(() => providerRegistry.refreshInstance(input.instanceId)),
+                  Effect.andThen(dshHarness.status),
+                  Effect.mapError((cause) =>
+                    isProviderSetupError(cause)
+                      ? cause
+                      : new ProviderSetupError({
+                          instanceId: input.instanceId,
+                          operation: "set-api-key",
+                          detail: "Could not save the DeepSeek Harness API key.",
+                          cause,
+                        }),
+                  ),
+                ),
+          [WS_METHODS.providerDshClearApiKey]: (input) =>
+            localManage !== true
+              ? Effect.fail(
+                  new ProviderSetupError({
+                    instanceId: input.instanceId,
+                    operation: "clear-api-key",
+                    detail: "DeepSeek Harness can only be managed on this computer.",
+                  }),
+                )
+              : dshHarness.clearApiKey(input.instanceId).pipe(
+                  Effect.tap(() => providerRegistry.refreshInstance(input.instanceId)),
+                  Effect.andThen(dshHarness.status),
+                  Effect.mapError((cause) =>
+                    isProviderSetupError(cause)
+                      ? cause
+                      : new ProviderSetupError({
+                          instanceId: input.instanceId,
+                          operation: "clear-api-key",
+                          detail: "Could not clear the DeepSeek Harness API key.",
+                          cause,
+                        }),
+                  ),
+                ),
+          [WS_METHODS.providerDshLoginStart]: (input) =>
+            localManage !== true
+              ? Effect.fail(
+                  new ProviderSetupError({
+                    instanceId: input.instanceId,
+                    operation: "login",
+                    detail: "DeepSeek Harness can only be managed on this computer.",
+                  }),
+                )
+              : dshHarness.startLogin(input.instanceId).pipe(
+                  Effect.tap((started) =>
+                    started.openUrl === null
+                      ? Effect.void
+                      : externalLauncher.launchBrowser(started.openUrl).pipe(Effect.ignore),
+                  ),
+                  Effect.map(({ openUrl: _openUrl, ...state }) => state),
+                  Effect.mapError((cause) =>
+                    isProviderSetupError(cause)
+                      ? cause
+                      : new ProviderSetupError({
+                          instanceId: input.instanceId,
+                          operation: "login",
+                          detail: "Could not start DeepSeek Harness login.",
+                          cause,
+                        }),
+                  ),
+                ),
+          [WS_METHODS.providerDshLoginCancel]: (input) =>
+            localManage !== true
+              ? Effect.fail(
+                  new ProviderSetupError({
+                    instanceId: input.instanceId,
+                    operation: "login-cancel",
+                    detail: "DeepSeek Harness can only be managed on this computer.",
+                  }),
+                )
+              : dshHarness.cancelLogin(input.instanceId).pipe(
+                  Effect.mapError((cause) =>
+                    isProviderSetupError(cause)
+                      ? cause
+                      : new ProviderSetupError({
+                          instanceId: input.instanceId,
+                          operation: "login-cancel",
+                          detail: "Could not cancel DeepSeek Harness login.",
+                          cause,
+                        }),
+                  ),
+                ),
+          [WS_METHODS.providerDshLoginSubscribe]: (input) =>
+            dshHarness.auth.changes(input.instanceId),
+          [WS_METHODS.providerDshSignOut]: (input) =>
+            localManage !== true
+              ? Effect.fail(
+                  new ProviderSetupError({
+                    instanceId: input.instanceId,
+                    operation: "sign-out",
+                    detail: "DeepSeek Harness can only be managed on this computer.",
+                  }),
+                )
+              : dshHarness.signOut(input.instanceId).pipe(
+                  Effect.tap(() => providerRegistry.refreshInstance(input.instanceId)),
+                  Effect.andThen(dshHarness.status),
+                  Effect.mapError((cause) =>
+                    isProviderSetupError(cause)
+                      ? cause
+                      : new ProviderSetupError({
+                          instanceId: input.instanceId,
+                          operation: "sign-out",
+                          detail: "Could not sign out of DeepSeek Harness.",
+                          cause,
+                        }),
+                  ),
+                ),
           [WS_METHODS.serverUpdateServer]: (input) => serverSelfUpdate.update(input),
           [WS_METHODS.serverGetNpmRelease]: (input) => npmRelease.get(input),
           [WS_METHODS.serverUpdateServerWithProgress]: (input) =>
@@ -4875,7 +5190,8 @@ const layerWsRpc = (
                     operation: "TaskFolders.create",
                     command: "git worktree add",
                     cwd: input.cwd,
-                    detail: cause.detail,
+                    detail:
+                      "detail" in cause ? cause.detail : "DeepSeek Harness installation failed.",
                   }),
               ),
               Effect.filterOrElse(
@@ -4899,7 +5215,10 @@ const layerWsRpc = (
                         operation: "TaskFolders.remove",
                         command: "git worktree remove",
                         cwd: input.cwd,
-                        detail: cause.detail,
+                        detail:
+                          "detail" in cause
+                            ? cause.detail
+                            : "DeepSeek Harness installation failed.",
                       })
                     : cause,
                 ),
@@ -5021,6 +5340,7 @@ export const WS_RPC_SERVER_OPTIONS = {
 export interface WsConnectionContext {
   readonly session: EnvironmentAuth.AuthenticatedSession;
   readonly settingsClient: ServerSettings.SettingsClient;
+  readonly localManage?: boolean;
   readonly directFileAttachments?: ExecutionEnvironmentCapabilities["fileAttachments"] | undefined;
   readonly middleware: Layer.Layer<RpcScopeAuthorization | RpcInstrumentation.RpcInstrumentation>;
 }
@@ -5081,6 +5401,7 @@ export const makeWsRoute = <E, R>(
       const connection: WsConnectionContext = {
         session,
         settingsClient: readSettingsClient(url.value),
+        localManage: isTrustedLocalManageRequest(request, session.subject),
         directFileAttachments: isDirectRouteRequest(request)
           ? {
               maxUploadBytes: PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES,
@@ -5165,6 +5486,7 @@ export const layer = Layer.unwrap(
                   reportProfiles,
                   connection.settingsClient,
                   connection.directFileAttachments,
+                  connection.localManage,
                 ),
               ),
             ).pipe(

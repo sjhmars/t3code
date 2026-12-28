@@ -192,6 +192,18 @@ function isForwarded(request: HttpServerRequest.HttpServerRequest): boolean {
   );
 }
 
+/** 本机管理只信任回环对端，且不能经过转发头或隧道。 */
+export function isTrustedLocalManageRequest(
+  request: HttpServerRequest.HttpServerRequest,
+  sessionSubject?: string,
+): boolean {
+  if (sessionSubject === "desktop-bootstrap") return true;
+  if (request.headers["cf-ray"] !== undefined) return false;
+  if (isForwarded(request)) return false;
+  const peer = readRemoteAddressFromSource(request.source);
+  return peer !== undefined && isLoopbackIpAddress(peer);
+}
+
 export function isDirectRouteRequest(request: HttpServerRequest.HttpServerRequest): boolean {
   // Cloudflare tunnels can look like loopback even with no forwarded address.
   if (request.headers["cf-ray"] !== undefined) return false;

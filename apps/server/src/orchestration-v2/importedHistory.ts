@@ -5,12 +5,14 @@ import type {
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
 import * as DateTime from "effect/DateTime";
+import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
 
 /** One message of a conversation that happened before its thread ran here. */
 export interface ImportedHistoryMessage {
   readonly role: "user" | "assistant" | "reasoning";
   readonly text: string;
   readonly createdAt: string;
+  readonly attachments?: ReadonlyArray<ChatAttachment>;
 }
 
 /**
@@ -65,7 +67,7 @@ export function importedMessageEvents(input: {
     nodeId: null,
     role: input.message.role,
     text: input.message.text,
-    attachments: [],
+    attachments: input.message.attachments ?? [],
     streaming: false,
     createdAt: at,
     updatedAt: at,
@@ -80,7 +82,7 @@ export function importedMessageEvents(input: {
           messageId,
           inputIntent: "turn_start",
           text: input.message.text,
-          attachments: [],
+          attachments: input.message.attachments ?? [],
         }
       : {
           ...common,

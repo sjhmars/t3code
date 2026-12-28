@@ -1,7 +1,7 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { msg, T, useGT, useMessages } from "gt-react";
 
-import { APP_VERSION } from "../../branding";
+import { APP_BASE_NAME, APP_VERSION } from "../../branding";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { InlineButton } from "../ui/button";
 import { stackedThreadToast, toastManager } from "../ui/toast";
@@ -30,7 +30,7 @@ export function AboutVersionTitle() {
   return (
     <span className="inline-flex items-baseline gap-2">
       <span>
-        <T>Version</T>
+        {APP_BASE_NAME} <T>Version</T>
       </span>
       <code className="text-2xs font-medium">
         <SharedTooltipTrigger

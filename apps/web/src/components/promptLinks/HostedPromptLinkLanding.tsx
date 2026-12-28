@@ -1,3 +1,4 @@
+import { DESKTOP_SCHEME } from "@t3tools/shared/desktopBrand";
 import { parseNewThreadLink } from "@t3tools/client-runtime/prompt-links";
 import {
   type LinkedPrompt,
@@ -175,7 +176,7 @@ function HostedPromptLinkLanding({
   const [lastChoice, setLastChoice] = useState(opener);
   const [rememberNextChoice, setRememberNextChoice] = useState(false);
   const remember = opener !== null || rememberNextChoice;
-  const deepLink = promptLinkDeepLink(appPath);
+  const deepLink = promptLinkDeepLink(appPath, DESKTOP_SCHEME);
   const onPhone = /android|iphone|ipad/i.test(navigator.userAgent);
   const autoOpenedRef = useRef(false);
 

@@ -181,6 +181,20 @@ describe("new provider", () => {
     expect(view(form, mac, mini).targets).toMatchObject({ chosen: [], stuck: true });
   });
 
+  it("adds managed DeepSeek Harness without a command path", () => {
+    const mac = environment("mac");
+    const dsh = newProviderOptions([mac]).agents.find((option) => option.key === "dsh-harness");
+    expect(dsh).toBeDefined();
+    let form = chooseNewProvider(newProviderForm([mac]), dsh!, uuid);
+    form = updateNewProvider(form, { label: "DeepSeek Harness" });
+    expect(view(form, mac).problems).toEqual([]);
+    expect(view(form, mac).sent?.instance.config).toMatchObject({
+      source: "local",
+      commandPath: "",
+      managedHarness: "dsh",
+    });
+  });
+
   it("keeps a command's variables as typed and sends them once they are right", () => {
     const mac = environment("mac");
     const [, manual] = newProviderOptions([mac]).agents;

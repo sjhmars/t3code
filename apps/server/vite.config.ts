@@ -3,6 +3,7 @@ import "vite-plus/test/config";
 import * as NodeFS from "node:fs";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- tsdown needs the asset path when it reads this config.
 import * as NodePath from "node:path";
+import * as NodeUtil from "node:util";
 import { defineConfig, mergeConfig } from "vite-plus";
 
 import baseConfig from "../../vite.config.ts";
@@ -32,6 +33,10 @@ const serverAssets = Object.fromEntries(
 );
 
 const repoEnv = loadRepoEnv();
+const t1DesktopConnect = process.env.T1_BUILD_CONNECT === "1";
+const t1PublicConfig = t1DesktopConnect
+  ? NodeUtil.parseEnv(NodeFS.readFileSync(new URL("../../.env.example", import.meta.url), "utf8"))
+  : {};
 const serverManifestPath = NodePath.join(import.meta.dirname, "package.json");
 // The desktop packager passes APP_VERSION; it can equal the manifest at a commit tagged otherwise.
 const buildVersion =
@@ -193,12 +198,20 @@ export default mergeConfig(
         ),
         __T3CODE_BUILD_CHANNEL__: JSON.stringify(cliBuildChannel),
         __T3CODE_TELEMETRY_CHANNEL__: JSON.stringify(telemetryChannel),
-        __T3CODE_BUILD_RELAY_URL__: JSON.stringify(repoEnv.T3CODE_RELAY_URL?.trim() ?? ""),
+        __T1_DESKTOP_CONNECT__: JSON.stringify(t1DesktopConnect),
+        __T3CODE_BUILD_RELAY_URL__: JSON.stringify(
+          (t1PublicConfig.T3CODE_RELAY_URL ?? repoEnv.T3CODE_RELAY_URL)?.trim() ?? "",
+        ),
         __T3CODE_BUILD_CLERK_PUBLISHABLE_KEY__: JSON.stringify(
-          repoEnv.T3CODE_CLERK_PUBLISHABLE_KEY?.trim() ?? "",
+          (
+            t1PublicConfig.T3CODE_CLERK_PUBLISHABLE_KEY ?? repoEnv.T3CODE_CLERK_PUBLISHABLE_KEY
+          )?.trim() ?? "",
         ),
         __T3CODE_BUILD_CLERK_CLI_OAUTH_CLIENT_ID__: JSON.stringify(
-          repoEnv.T3CODE_CLERK_CLI_OAUTH_CLIENT_ID?.trim() ?? "",
+          (
+            t1PublicConfig.T3CODE_CLERK_CLI_OAUTH_CLIENT_ID ??
+            repoEnv.T3CODE_CLERK_CLI_OAUTH_CLIENT_ID
+          )?.trim() ?? "",
         ),
       },
     },

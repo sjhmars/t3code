@@ -1,3 +1,4 @@
+import { T1SessionImport } from "./T1SessionImport";
 import { useAuth } from "@clerk/react";
 import { useAtomValue } from "@effect/atom-react";
 import {
@@ -353,6 +354,11 @@ export function WelcomePage({
                     onFind={() => setScanRequested(true)}
                   />
                 )}
+              </div>
+            ) : null}
+            {isPrimary ? (
+              <div className="my-2">
+                <T1SessionImport disabled={isImporting} />
               </div>
             ) : null}
             {projectsOpen && showPhone ? <PhoneSection environmentId={environmentId} /> : null}
@@ -972,8 +978,8 @@ function FindProjectsSection({
           </span>
           <span className="block text-xs text-muted-foreground">
             <T>
-              T3 Code can read your <Var>{importSourcesLabel}</Var> session history to find the
-              folders you worked in, and their git remotes.
+              T1 can read your <Var>{importSourcesLabel}</Var> session history to find the folders
+              you worked in, and their git remotes.
             </T>
           </span>
         </span>

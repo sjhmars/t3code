@@ -121,7 +121,13 @@ export function resolveWebIconOverrides(
   ];
 }
 
-export const DEVELOPMENT_ICON_OVERRIDES = resolveWebIconOverrides("development", "dist/client");
+// The server serves the same T1 artwork as the browser, including the desktop splash screen.
+export const DEVELOPMENT_ICON_OVERRIDES: ReadonlyArray<IconOverride> = Object.values(
+  WEB_ICON_TARGET_FILENAMES,
+).map((name) => ({
+  sourceRelativePath: "apps/web/public/" + name,
+  targetRelativePath: "dist/client/" + name,
+}));
 
 export const DEVELOPMENT_PUBLIC_ICON_OVERRIDES = resolveWebIconOverrides(
   "development",

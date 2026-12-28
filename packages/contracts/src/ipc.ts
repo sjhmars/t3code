@@ -1198,6 +1198,9 @@ export interface DesktopBridge {
   /** The environment ID recorded in this app's T3 home, such as its own machine's background service. */
   getHostEnvironmentId?: () => Promise<string | null>;
   getLocalEnvironmentBearerToken: () => Promise<string>;
+  t1DesktopLocal?: (
+    action: import("./t1Desktop.ts").T1DesktopAction,
+  ) => Promise<import("./t1Desktop.ts").T1DesktopResult>;
   getClientSettings: () => Promise<ClientSettings | null>;
   setClientSettings: (settings: ClientSettings) => Promise<void>;
   getConnectionCatalog: () => Promise<string | null>;

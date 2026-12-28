@@ -478,9 +478,9 @@ const discoverAcpRegistryModelOptions = Effect.fn("AcpRegistryProbe.discoverMode
 );
 
 const isolateDeepSeekProbeHistory = Effect.fn("AcpRegistryProbe.isolateDeepSeekProbeHistory")(
-  function* (commandPath: string, spawn: AcpSessionRuntime.AcpSpawnInput) {
+  function* (commandPath: string, spawn: AcpSessionRuntime.AcpSpawnInput, managedHarness: string) {
     const executable = (commandPath || spawn.command).split(/[\\/]/u).at(-1) ?? "";
-    if (!/^dsh(?:\.cmd|\.exe)?$/iu.test(executable)) return spawn;
+    if (managedHarness !== "dsh" && !/^dsh(?:\.cmd|\.exe)?$/iu.test(executable)) return spawn;
 
     const argumentSeparator = spawn.args.indexOf("--");
     const launcherArgs =
@@ -528,6 +528,7 @@ export const probeAcpRegistryConfiguration = Effect.fn("AcpRegistryProbe.probeCo
       const spawn = yield* isolateDeepSeekProbeHistory(
         input.settings.commandPath,
         resolved.spawn,
+        input.settings.managedHarness,
       ).pipe(
         Effect.mapError(
           (cause) =>

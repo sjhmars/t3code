@@ -348,13 +348,36 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
 
       assert.isNull(preview.publish);
       assert.isNull(previewChannel.publish);
-      assert.deepStrictEqual(release.publish, [
-        {
-          provider: "github",
-          owner: "pingdotgg",
-          repo: "t3code",
-          releaseType: "release",
-        },
+      assert.isNull(release.publish);
+      const windows = yield* createBuildConfig(
+        "win",
+        "nsis",
+        "0.1.17",
+        false,
+        false,
+        undefined,
+        undefined,
+      );
+      assert.equal(windows.appId, "io.github.sjhmars.t1");
+      assert.equal(windows.productName, "T1");
+      assert.isNull(windows.publish);
+      const ownRelease = yield* createBuildConfig(
+        "win",
+        "nsis",
+        "0.1.17",
+        false,
+        false,
+        undefined,
+        undefined,
+      ).pipe(
+        Effect.provide(
+          ConfigProvider.layer(
+            ConfigProvider.fromEnv({ env: { T1_DESKTOP_UPDATE_REPOSITORY: "sjhmars/t3code" } }),
+          ),
+        ),
+      );
+      assert.deepStrictEqual(ownRelease.publish, [
+        { provider: "github", owner: "sjhmars", repo: "t3code", releaseType: "release" },
       ]);
     }).pipe(
       Effect.provide(
@@ -409,7 +432,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     }).pipe(
       Effect.provide(
         ConfigProvider.layer(
-          ConfigProvider.fromEnv({ env: { GITHUB_REPOSITORY: "pingdotgg/t3code" } }),
+          ConfigProvider.fromEnv({ env: { T1_DESKTOP_UPDATE_REPOSITORY: "sjhmars/t3code" } }),
         ),
       ),
     ),
@@ -927,7 +950,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     });
 
     assert.deepStrictEqual(configuration, {
-      appId: "com.t3tools.t3code",
+      appId: "io.github.sjhmars.t1",
       teamId: "ABC1234567",
       rpDomains: ["example.clerk.accounts.dev"],
       provisioningProfilePath: "/tmp/t3code.provisionprofile",
@@ -950,7 +973,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
       "clerk.example.com",
       "example.clerk.accounts.dev",
     ]);
-    assert.include(entitlements, "<string>ABC1234567.com.t3tools.t3code</string>");
+    assert.include(entitlements, "<string>ABC1234567.io.github.sjhmars.t1</string>");
     assert.include(entitlements, "<string>webcredentials:clerk.example.com</string>");
     assert.include(entitlements, "<string>webcredentials:example.clerk.accounts.dev</string>");
     assert.include(entitlements, "<key>com.apple.security.cs.allow-jit</key>");

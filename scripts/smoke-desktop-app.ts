@@ -33,7 +33,10 @@ if (!executable)
 const artifactsDir = NodePath.resolve(values["artifacts-dir"] ?? "desktop-launch-check");
 
 const home = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-desktop-launch-"));
-const t3Home = NodePath.join(home, "t3");
+const windowsPackage = executable.toLowerCase().endsWith(".exe") && !values.app;
+const t3Home = NodePath.join(home, ".t1");
+const otherHome = NodePath.join(home, ".t3");
+const appData = NodePath.join(home, "Roaming");
 NodeFS.mkdirSync(NodePath.join(t3Home, "userdata"), { recursive: true });
 NodeFS.copyFileSync(FIXTURE_DB, NodePath.join(t3Home, "userdata/statev2.sqlite"));
 
@@ -79,7 +82,7 @@ try {
     [
       ...(values.app ? [NodePath.resolve(values.app)] : []),
       // Linux CI runners do not allow the Chromium sandbox's user namespaces.
-      "--no-sandbox",
+      ...(windowsPackage ? [] : ["--no-sandbox"]),
       "--remote-debugging-port=0",
     ],
     {
@@ -88,9 +91,23 @@ try {
       // main process on a keychain dialog. macOS keeps its Electron profile in the runner's HOME.
       env: {
         ...process.env,
+        ELECTRON_RUN_AS_NODE: undefined,
+        ELECTRON_NO_ASAR: undefined,
         XDG_CONFIG_HOME: NodePath.join(home, ".config"),
         XDG_DATA_HOME: NodePath.join(home, ".local/share"),
-        T3CODE_HOME: t3Home,
+        // Prove the installed app ignores the official environment, without touching a real profile.
+        ...(windowsPackage
+          ? {
+              USERPROFILE: home,
+              HOME: home,
+              APPDATA: appData,
+              LOCALAPPDATA: NodePath.join(home, "Local"),
+              T1_HOME: undefined,
+              T1_PORT: undefined,
+              T3CODE_HOME: otherHome,
+              T3CODE_PORT: "3773",
+            }
+          : { T1_HOME: t3Home, T3CODE_HOME: t3Home, APPDATA: appData }),
         T3CODE_TELEMETRY_ENABLED: "false",
         T3CODE_DISABLE_AUTO_UPDATE: "true",
       },
@@ -110,6 +127,40 @@ try {
     const thread = page.locator("li[data-thread-item]", { hasText: THREAD_TITLE });
     await thread.waitFor({ timeout: STEP_TIMEOUT_MS });
     step = "opening the thread";
+    if (windowsPackage) {
+      step = "verifying T1 identity and isolation";
+      const url = new URL(page.url());
+      if (url.protocol !== "t1code:" || url.host !== "app")
+        throw new Error("Unexpected desktop origin");
+      const displayName = await page.evaluate(() => {
+        if (!("desktopBridge" in window)) return undefined;
+        const bridge = window.desktopBridge as {
+          getAppBranding: () => { displayName: string } | null;
+        };
+        return bridge.getAppBranding()?.displayName;
+      });
+      if (displayName !== "T1") throw new Error("Unexpected T1 display name: " + displayName);
+      if (NodeFS.existsSync(otherHome) || NodeFS.existsSync(NodePath.join(appData, "t3code-v2"))) {
+        throw new Error("T1 wrote to the official test profile");
+      }
+      if (!NodeFS.existsSync(NodePath.join(appData, "T1"))) throw new Error("T1 profile missing");
+      step = "checking the bundled T1 icon";
+      const actualIcon = await page.evaluate(async () => {
+        const response = await window.fetch("/apple-touch-icon.png");
+        return Array.from(new Uint8Array(await response.arrayBuffer()));
+      });
+      const expectedIcon = NodeFS.readFileSync(
+        new URL("../apps/web/public/apple-touch-icon.png", import.meta.url),
+      );
+      if (!expectedIcon.equals(Buffer.from(actualIcon)))
+        throw new Error("Unexpected packaged web icon");
+      NodeFS.mkdirSync(artifactsDir, { recursive: true });
+      await page.screenshot({
+        path: NodePath.join(artifactsDir, "t1-launch.png"),
+        timeout: 10_000,
+      });
+      console.log("T1 profile, desktop origin, display name and separate home verified.");
+    }
     await thread.click();
     await page.getByText(THREAD_MESSAGE).waitFor({ timeout: STEP_TIMEOUT_MS });
   } catch (error) {

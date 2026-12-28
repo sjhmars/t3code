@@ -25,6 +25,8 @@ import * as ManagedProviders from "../policy/managedProviders.ts";
 import * as Settings from "../serverSettings.ts";
 import * as SecretResolver from "../secrets/SecretResolver.ts";
 import { BUILT_IN_DRIVERS, type BuiltInDriversEnv } from "./builtInDrivers.ts";
+import * as DshHarness from "./dsh/DshHarness.ts";
+import { wrapAcpRegistryDriver } from "./dsh/wrapAcpRegistryDriver.ts";
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
 import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMutator.ts";
 import * as ProviderOrchestrationAdapterInfrastructure from "./ProviderOrchestrationAdapterInfrastructure.ts";
@@ -52,7 +54,8 @@ type ProviderInstanceRegistryHydrationEnv =
   // The Claude runner counts its CLIs as running agents for port discovery.
   | PortScanner.PortDiscovery
   // Adapter ids read which subagent threads predate short ids.
-  | SqlClient.SqlClient;
+  | SqlClient.SqlClient
+  | DshHarness.DshHarness;
 
 export const deriveProviderInstanceConfigMap = (
   settings: ServerSettings,
@@ -201,8 +204,12 @@ export const layer: Layer.Layer<
     );
     // Instances of drivers the policy leaves out stay listed, as unavailable, so their threads
     // explain why instead of losing their provider.
+    const dshHarness = yield* DshHarness.DshHarness;
+    const drivers = BUILT_IN_DRIVERS.map((driver) =>
+      driver.driverKind === "acpRegistry" ? wrapAcpRegistryDriver(dshHarness) : driver,
+    ) as typeof BUILT_IN_DRIVERS;
     const layerMutable = ProviderInstanceRegistry.layer({
-      drivers: BUILT_IN_DRIVERS,
+      drivers,
       configMap: initialConfigMap,
       blockedReason: (driver) =>
         ManagedProviders.disallowedDriverReason(serverSettings.managedPolicy, driver),

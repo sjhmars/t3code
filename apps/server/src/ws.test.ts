@@ -129,6 +129,7 @@ import * as PairingGrantStore from "./auth/PairingGrantStore.ts";
 import * as RpcAuthorization from "./auth/RpcAuthorization.ts";
 import * as ProviderInstanceRegistry from "./provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
+import * as DshHarness from "./provider/dsh/DshHarness.ts";
 import * as RemoteOpenTargets from "./environment/RemoteOpenTargets.ts";
 import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import * as SessionStore from "./auth/SessionStore.ts";
@@ -430,6 +431,7 @@ const makeLayerConfigSources = () => {
     Keybindings.layer,
     EnvironmentTheme.layer,
     ProviderInstanceRegistry.layerEmpty,
+    DshHarness.layerTest,
     ExternalLauncher.layer,
     SessionStore.layer,
     PairingGrantStore.layer,

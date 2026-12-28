@@ -2384,12 +2384,13 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
         const absoluteCommand = path.isAbsolute(command)
           ? command
           : `${path.resolve(root)}${path.sep}${command.slice(root.length)}`;
+        const spawnCwd = (settings.spawnCwd ?? "").trim();
         return {
           distribution: "local",
           spawn: {
             command: absoluteCommand,
             args: settings.commandArgs,
-            cwd,
+            cwd: spawnCwd === "" ? cwd : spawnCwd,
             env,
             shell: false,
           },

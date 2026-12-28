@@ -20,6 +20,7 @@ import {
   acpRegistryAgentConfig,
   isConfiguredAcpRegistryAgent,
 } from "./acpAgents.ts";
+import { DSH_HARNESS_KEY, managedDshInstanceConfig } from "./dshHarness.ts";
 import {
   type EnvironmentFormChoice,
   environmentFormChoice,
@@ -119,6 +120,12 @@ const ACP_OPTIONS: ReadonlyArray<NewProviderOption> = [
     label: msg("Enter manually"),
     note: msg("A registry ID, or a command on the environment"),
   },
+  {
+    key: DSH_HARNESS_KEY,
+    driverKind: ProviderDriverKind.make(ACP_REGISTRY_DRIVER),
+    label: msg("DeepSeek Harness"),
+    note: msg("T3 Code installs and runs the official DeepSeek Harness"),
+  },
 ];
 
 /** What the user chose for a provider that isn't added yet. */
@@ -147,12 +154,14 @@ const newProviderDraft = (
   label:
     option.key === CHATGPT_KEY
       ? resolve(msg({ context: "default name for a ChatGPT account" })`Personal`)
-      : option.driverKind === ACP_REGISTRY_DRIVER
-        ? ""
-        : resolve(option.label),
+      : option.key === DSH_HARNESS_KEY
+        ? resolve(msg("DeepSeek Harness"))
+        : option.driverKind === ACP_REGISTRY_DRIVER
+          ? ""
+          : resolve(option.label),
   accentColor: "",
   instanceIdOverride: null,
-  config: undefined,
+  config: option.key === DSH_HARNESS_KEY ? managedDshInstanceConfig() : undefined,
 });
 
 /**
@@ -786,6 +795,7 @@ const ACP_AGENT_ID = /^[a-z0-9][a-z0-9._-]*$/;
 
 /** What an agent entered by hand still lacks: its registry ID, or the command it runs. */
 function acpManualProblems({ config }: ProviderInstanceConfig): ReadonlyArray<ProviderTextId> {
+  if (readProviderConfigText(config, "managedHarness") === "dsh") return [];
   if (readProviderConfigText(config, "source") === "local") {
     return readProviderConfigText(config, "commandPath") === null ? ["config.commandPath"] : [];
   }
@@ -1061,7 +1071,9 @@ export function newProviderView(
           ...(idProblem === null ? [] : (["id"] as const)),
           ...providerDraftProblems(texts, description),
           ...secretProblems,
-          ...(option.key === ACP_MANUAL_KEY && edited !== null ? acpManualProblems(edited) : []),
+          ...((option.key === ACP_MANUAL_KEY || option.key === DSH_HARNESS_KEY) && edited !== null
+            ? acpManualProblems(edited)
+            : []),
           ...(variableProblems.size > 0 ? (["variables"] as const) : []),
         ];
   const sent: SentProvider | null =

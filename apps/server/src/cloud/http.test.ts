@@ -63,131 +63,169 @@ class LinkProofTestApi extends HttpApi.make("environment").add(
   EnvironmentHttpApi.groups.connect,
 ) {}
 
-const layerConfig = Layer.effect(
-  ServerConfig.ServerConfig,
-  Effect.gen(function* () {
-    const config = yield* ServerConfig.ServerConfig;
-    return {
-      ...config,
-      mode: "desktop" as const,
-      host: "0.0.0.0",
-      port: 3773,
-      desktopBootstrapToken: DESKTOP_BOOTSTRAP_TOKEN,
-    };
-  }),
-).pipe(Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-link-proof-test-" })));
+const layerConfig = (localOnlyManagement: boolean) =>
+  Layer.effect(
+    ServerConfig.ServerConfig,
+    Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
+      return {
+        ...config,
+        mode: "desktop" as const,
+        host: "0.0.0.0",
+        port: 3773,
+        desktopBootstrapToken: DESKTOP_BOOTSTRAP_TOKEN,
+        ...(localOnlyManagement ? { t1DesktopCapability: "a".repeat(64) } : {}),
+      };
+    }),
+  ).pipe(Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-link-proof-test-" })));
 
 // Real credential issuance, verification, origin checks and signing; no relay or tunnel is started.
-const layerLinkProofRoutes = HttpApiBuilder.layer(LinkProofTestApi).pipe(
-  Layer.provide([AuthHttp.layer, ConnectHttp.layer]),
-  Layer.provide(AuthHttp.layerAuthenticatedAuth),
-  Layer.provide(ServerHttp.layerApiBodyLimit),
-  Layer.provide(CloudLink.layerWithAwarenessCatchUp()),
-  Layer.provide(ServerSettings.ServerSettingsService.layerTest()),
-  Layer.provide(EnvironmentKeys.layer),
-  Layer.provide(ConnectReachability.layer),
-  Layer.provide(CliTokenManager.layer),
-  Layer.provide(ExternalLauncher.layer),
-  Layer.provide(EnvironmentAuth.layer),
-  Layer.provide([
-    ManagedPolicy.layerTest(),
-    SqlitePersistence.layerMemory,
-    ServerEnvironment.layerIdentity,
-    Layer.succeed(
-      ServerEnvironment.ServerEnvironment,
-      ServerEnvironment.ServerEnvironment.of({
-        getEnvironmentId: Effect.succeed(EnvironmentId.make("wsl-environment")),
-        getDescriptor: Effect.succeed({
-          environmentId: EnvironmentId.make("wsl-environment"),
-          label: "WSL",
-          platform: { os: "linux", arch: "x64" },
-          serverVersion: "0.0.0-test",
-          capabilities: { repositoryIdentity: false },
+const layerLinkProofRoutes = (localOnlyManagement: boolean) =>
+  HttpApiBuilder.layer(LinkProofTestApi).pipe(
+    Layer.provide([AuthHttp.layer, ConnectHttp.layer]),
+    Layer.provide(AuthHttp.layerAuthenticatedAuth),
+    Layer.provide(ServerHttp.layerApiBodyLimit),
+    Layer.provide(CloudLink.layerWithAwarenessCatchUp()),
+    Layer.provide(ServerSettings.ServerSettingsService.layerTest()),
+    Layer.provide(EnvironmentKeys.layer),
+    Layer.provide(ConnectReachability.layer),
+    Layer.provide(CliTokenManager.layer),
+    Layer.provide(ExternalLauncher.layer),
+    Layer.provide(EnvironmentAuth.layer),
+    Layer.provide([
+      ManagedPolicy.layerTest(),
+      SqlitePersistence.layerMemory,
+      ServerEnvironment.layerIdentity,
+      Layer.succeed(
+        ServerEnvironment.ServerEnvironment,
+        ServerEnvironment.ServerEnvironment.of({
+          getEnvironmentId: Effect.succeed(EnvironmentId.make("wsl-environment")),
+          getDescriptor: Effect.succeed({
+            environmentId: EnvironmentId.make("wsl-environment"),
+            label: "WSL",
+            platform: { os: "linux", arch: "x64" },
+            serverVersion: "0.0.0-test",
+            capabilities: { repositoryIdentity: false },
+          }),
         }),
-      }),
-    ),
-    Layer.succeed(
-      ManagedEndpointRuntime.CloudManagedEndpointRuntime,
-      ManagedEndpointRuntime.CloudManagedEndpointRuntime.of({
-        applyConfig: () => Effect.succeed({ status: "disabled" }),
-        inspectConnector: Effect.succeed(null),
-        readinessChanged: Stream.never,
-        recoveryRequests: Stream.never,
-        requestRecovery: () => Effect.void,
-        restartConnector: () => Effect.succeed(false),
-        tunnelConnected: Stream.never,
-        tunnelWanted: Stream.empty,
-        withLinkStateLock: (effect) => effect,
-      }),
-    ),
-    Layer.succeed(
-      HttpServer.HttpServer,
-      HttpServer.HttpServer.of({
-        address: NetAddress.inetAddressFromIpStringUnsafe("0.0.0.0", 3773),
-        serve: () => Effect.void,
-      }),
-    ),
-    Layer.succeed(
-      HttpClient.HttpClient,
-      HttpClient.make(() => Effect.die("Unexpected relay call")),
-    ),
-  ]),
-  Layer.provideMerge(ServerSecretStore.layer),
-  Layer.provide(layerConfig),
-  Layer.provideMerge(HttpPlatform.layer.pipe(Layer.provideMerge(Etag.layerWeak))),
-  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-);
+      ),
+      Layer.succeed(
+        ManagedEndpointRuntime.CloudManagedEndpointRuntime,
+        ManagedEndpointRuntime.CloudManagedEndpointRuntime.of({
+          applyConfig: () => Effect.succeed({ status: "disabled" }),
+          inspectConnector: Effect.succeed(null),
+          readinessChanged: Stream.never,
+          recoveryRequests: Stream.never,
+          requestRecovery: () => Effect.void,
+          restartConnector: () => Effect.succeed(false),
+          tunnelConnected: Stream.never,
+          tunnelWanted: Stream.empty,
+          withLinkStateLock: (effect) => effect,
+        }),
+      ),
+      Layer.succeed(
+        HttpServer.HttpServer,
+        HttpServer.HttpServer.of({
+          address: NetAddress.inetAddressFromIpStringUnsafe("0.0.0.0", 3773),
+          serve: () => Effect.void,
+        }),
+      ),
+      Layer.succeed(
+        HttpClient.HttpClient,
+        HttpClient.make(() => Effect.die("Unexpected relay call")),
+      ),
+    ]),
+    Layer.provideMerge(ServerSecretStore.layer),
+    Layer.provide(layerConfig(localOnlyManagement)),
+    Layer.provideMerge(HttpPlatform.layer.pipe(Layer.provideMerge(Etag.layerWeak))),
+    Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  );
 
 const responseJson = (response: Response) => Effect.promise(() => response.json());
 
 // Scoped: the web handler and its layer are disposed when the test's scope closes.
-const linkProofClient = Effect.gen(function* () {
-  const { handler } = yield* Effect.acquireRelease(
-    Effect.sync(() => HttpRouter.toWebHandler(layerLinkProofRoutes, { disableLogger: true })),
-    (web) => Effect.promise(() => web.dispose()),
-  );
-  const post = (path: string, payload: unknown, headers?: Record<string, string>) =>
-    Effect.promise(() =>
-      handler(
-        new Request(`${NON_LOOPBACK_ORIGIN}${path}`, {
-          method: "POST",
-          headers: { "content-type": "application/json", ...headers },
-          body: JSON.stringify(payload),
-        }),
+const makeLinkProofClient = (localOnlyManagement: boolean) =>
+  Effect.gen(function* () {
+    const { handler } = yield* Effect.acquireRelease(
+      Effect.sync(() =>
+        HttpRouter.toWebHandler(layerLinkProofRoutes(localOnlyManagement), { disableLogger: true }),
       ),
+      (web) => Effect.promise(() => web.dispose()),
     );
-  const exchange = Effect.fnUntraced(function* (credential: string, scope?: string) {
-    const response = yield* Effect.promise(() =>
-      handler(
-        new Request(`${NON_LOOPBACK_ORIGIN}/oauth/token`, {
-          method: "POST",
-          body: new URLSearchParams({
-            grant_type: AuthTokenExchangeGrantType,
-            subject_token: credential,
-            subject_token_type: AuthEnvironmentBootstrapTokenType,
-            requested_token_type: AuthAccessTokenType,
-            ...(scope ? { scope } : {}),
+    const post = (path: string, payload: unknown, headers?: Record<string, string>) =>
+      Effect.promise(() =>
+        handler(
+          new Request(`${NON_LOOPBACK_ORIGIN}${path}`, {
+            method: "POST",
+            headers: { "content-type": "application/json", ...headers },
+            body: JSON.stringify(payload),
           }),
-        }),
-      ),
-    );
-    expect(response.status).toBe(200);
-    const payload = (yield* responseJson(response)) as { access_token: string };
-    return payload.access_token;
+        ),
+      );
+    const exchange = Effect.fnUntraced(function* (credential: string, scope?: string) {
+      const response = yield* Effect.promise(() =>
+        handler(
+          new Request(`${NON_LOOPBACK_ORIGIN}/oauth/token`, {
+            method: "POST",
+            body: new URLSearchParams({
+              grant_type: AuthTokenExchangeGrantType,
+              subject_token: credential,
+              subject_token_type: AuthEnvironmentBootstrapTokenType,
+              requested_token_type: AuthAccessTokenType,
+              ...(scope ? { scope } : {}),
+            }),
+          }),
+        ),
+      );
+      expect(response.status).toBe(200);
+      const payload = (yield* responseJson(response)) as { access_token: string };
+      return payload.access_token;
+    });
+    const linkableHere = (token: string) =>
+      Effect.promise(() =>
+        handler(
+          new Request(`${NON_LOOPBACK_ORIGIN}/api/connect/link-state`, {
+            headers: { authorization: `Bearer ${token}` },
+          }),
+        ),
+      ).pipe(
+        Effect.flatMap(responseJson),
+        Effect.map((state) => (state as { linkableHere?: boolean }).linkableHere),
+      );
+    return { post, exchange, linkableHere };
   });
-  const linkableHere = (token: string) =>
-    Effect.promise(() =>
-      handler(
-        new Request(`${NON_LOOPBACK_ORIGIN}/api/connect/link-state`, {
-          headers: { authorization: `Bearer ${token}` },
-        }),
-      ),
-    ).pipe(
-      Effect.flatMap(responseJson),
-      Effect.map((state) => (state as { linkableHere?: boolean }).linkableHere),
-    );
-  return { post, exchange, linkableHere };
-});
+
+const linkProofClient = makeLinkProofClient(false);
+
+it.effect("requires local desktop management for T1 Connect, even for a relay administrator", () =>
+  Effect.gen(function* () {
+    const { post, exchange, linkableHere } = yield* makeLinkProofClient(true);
+    const admin = yield* exchange(DESKTOP_BOOTSTRAP_TOKEN);
+    expect(yield* linkableHere(admin)).toBe(false);
+    const headers = { authorization: `Bearer ${admin}` };
+    const commands = [
+      ["/api/connect/link-proof", proofRequest],
+      [
+        "/api/connect/relay-config",
+        {
+          relayUrl: "https://relay.example.test",
+          cloudUserId: "test-link-owner",
+          environmentCredential: "test-environment-credential",
+          cloudMintPublicKey: "test-public-key",
+          endpointRuntime: null,
+        },
+      ],
+      ["/api/connect/unlink", {}],
+    ] as const;
+    for (const [route, payload] of commands) {
+      const response = yield* post(route, payload, headers);
+      expect(response.status).toBe(403);
+      expect(yield* responseJson(response)).toMatchObject({
+        message: "Manage this T1 computer from its local desktop settings.",
+      });
+    }
+  }),
+);
 
 describe("link proof over a non-loopback transport", () => {
   it.effect(

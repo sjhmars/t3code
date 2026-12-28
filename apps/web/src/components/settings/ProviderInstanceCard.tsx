@@ -89,6 +89,7 @@ import type {
   ProviderEnvironmentField,
 } from "@t3tools/provider-core/client";
 import { ProviderSettingsForm } from "./ProviderSettingsForm";
+import { isManagedDshInstance } from "@t3tools/client-runtime/dsh-harness";
 import { ProviderModelsSection } from "./ProviderModelsSection";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { ProviderAccentColorPicker } from "./ProviderAccentColorPicker";
@@ -1211,7 +1212,7 @@ export function ProviderInstanceCard({
     </>
   );
 
-  const runtimeFields = driverOption ? (
+  const runtimeFields = isManagedDshInstance(instance) ? null : driverOption ? (
     <ProviderSettingsForm
       definition={driverOption}
       value={instance.config}

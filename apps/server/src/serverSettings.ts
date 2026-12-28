@@ -1173,16 +1173,32 @@ function foldLegacyProjectSettings(
 }
 
 const make = Effect.gen(function* () {
-  const { settingsPath } = yield* ServerConfig.ServerConfig;
+  const { settingsPath, t1DesktopCapability } = yield* ServerConfig.ServerConfig;
   const fs = yield* FileSystem.FileSystem;
   const pathService = yield* Path.Path;
   const secretStore = yield* ServerSecretStore.ServerSecretStore;
   const sql = yield* SqlClient.SqlClient;
   const {
-    settings: managed,
+    settings: policySettings,
+    document: policyDocument,
     providers: managedProviders,
     summary: managedPolicy,
   } = yield* ManagedPolicy.ManagedPolicy;
+  const usesT1ApprovalDefault =
+    t1DesktopCapability !== undefined &&
+    policyDocument?.settings?.requireConnectDeviceApproval === undefined;
+  const managed = usesT1ApprovalDefault
+    ? {
+        ...policySettings,
+        defaults: { ...policySettings.defaults, requireConnectDeviceApproval: true },
+        withDefaults: (file: unknown) =>
+          policySettings.withDefaults(
+            isPlainRecord(file) && file.requireConnectDeviceApproval === undefined
+              ? { ...file, requireConnectDeviceApproval: true }
+              : file,
+          ),
+      }
+    : policySettings;
   // Locks are laid over every settings value that leaves this service, never persisted.
   const toEffective = (settings: ServerSettings) =>
     resolveTextGenerationProvider(

@@ -169,6 +169,7 @@ const CloudflaredConfig = Config.all({
 export interface CloudflaredRelayClientOptions {
   readonly baseDir: string;
   readonly releaseAsset?: CloudflaredReleaseAsset;
+  readonly managedOnly?: boolean;
 }
 
 export interface RelayClientShape {
@@ -343,11 +344,22 @@ export const makeCloudflaredRelayClient = Effect.fn("cloudflared.make")(function
     );
   });
 
+  const verifiedManagedBinary = (file: string) => {
+    if (!options.managedOnly) return Effect.succeed(true);
+    if (releaseAsset?.archive !== "binary") return Effect.succeed(false);
+    return fileSystem.readFile(file).pipe(
+      Effect.flatMap((bytes) => digest.digest(Digest.sha256, bytes)),
+      Effect.map((sum) => Hex.encode(sum) === releaseAsset.sha256),
+      Effect.orElseSucceed(() => false),
+    );
+  };
+
   const compatibleCandidate = Effect.fn("cloudflared.compatibleCandidate")(function* (
     executablePath: string,
     source: RelayClientExecutableSource,
     expectedVersion?: string,
   ) {
+    if (source === "managed" && !(yield* verifiedManagedBinary(executablePath))) return null;
     const version = yield* probeVersion(executablePath);
     if (version === null || compareCloudflaredVersions(version, CLOUDFLARED_MIN_VERSION) < 0) {
       return null;
@@ -421,7 +433,7 @@ export const makeCloudflaredRelayClient = Effect.fn("cloudflared.make")(function
   };
   const resolve: RelayClientShape["resolve"] = Effect.gen(function* () {
     const config = yield* loadCloudflaredConfig;
-    if (Option.isSome(config.executableOverride)) {
+    if (!options.managedOnly && Option.isSome(config.executableOverride)) {
       const override = yield* compatibleCandidate(config.executableOverride.value, "override");
       if (override) return override;
       yield* Effect.logWarning(
@@ -430,8 +442,13 @@ export const makeCloudflaredRelayClient = Effect.fn("cloudflared.make")(function
       );
       return missingStatus;
     }
-    const pinned = yield* compatibleCandidate(managedPath, "managed");
+    const pinned = yield* compatibleCandidate(
+      managedPath,
+      "managed",
+      options.managedOnly ? CLOUDFLARED_VERSION : undefined,
+    );
     if (pinned) return pinned;
+    if (options.managedOnly) return releaseAsset ? missingStatus : unsupportedStatus;
     for (const version of yield* olderManagedVersions) {
       const older = yield* compatibleCandidate(managedPathFor(version), "managed");
       if (older) return older;
@@ -609,7 +626,7 @@ export const makeCloudflaredRelayClient = Effect.fn("cloudflared.make")(function
   ) {
     yield* report("checking");
     const config = yield* loadCloudflaredConfig;
-    if (Option.isSome(config.executableOverride)) {
+    if (!options.managedOnly && Option.isSome(config.executableOverride)) {
       const override = yield* compatibleCandidate(config.executableOverride.value, "override");
       if (override) return override;
       return yield* new RelayClientInstallError({

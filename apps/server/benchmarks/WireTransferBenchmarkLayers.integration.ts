@@ -88,6 +88,7 @@ import * as DocumentText from "../src/provider/DocumentText.ts";
 import * as ProviderInstallationGate from "../src/provider/ProviderInstallationGate.ts";
 import * as ProviderInstanceRegistry from "../src/provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "../src/provider/ProviderRegistry.ts";
+import * as DshHarness from "../src/provider/dsh/DshHarness.ts";
 import * as PullRequestProviderRegistry from "../src/pullRequest/PullRequestProviderRegistry.ts";
 import * as PullRequestReadCache from "../src/pullRequest/PullRequestReadCache.ts";
 import * as PullRequestService from "../src/pullRequest/PullRequestService.ts";
@@ -452,6 +453,7 @@ export function makeWireBenchmarkServicesLayer(input: WireBenchmarkServicesInput
   ).pipe(Layer.provideMerge(stageBaseServices));
 
   const stageAuthAndDrivers = Layer.mergeAll(
+    DshHarness.layerTest,
     SecretResolver.layer,
     BackgroundPolicy.layer,
     LegacyV1ThreadImporter.layer,

@@ -1,10 +1,15 @@
+import { DESKTOP_NAME } from "@t3tools/shared/desktopBrand";
+
 const NIGHTLY_SERVER_VERSION_PATTERN = /^[^-+]+-(?:nightly|preview)\.\d{8}\.\d+$/;
 
 export function formatAppDisplayName(input: {
   readonly baseName: string;
   readonly stageLabel: string;
 }): string {
-  if (input.stageLabel.trim().toLowerCase() === "latest") {
+  if (
+    input.stageLabel.trim().toLowerCase() === "latest" ||
+    (input.baseName === DESKTOP_NAME && input.stageLabel === "Beta")
+  ) {
     return input.baseName;
   }
 

@@ -101,6 +101,13 @@ import {
   AcpRegistrySetProviderInput,
   AcpRegistrySetProviderResult,
 } from "./acpRegistry.ts";
+import {
+  DshHarnessBindInput,
+  DshHarnessInstanceInput,
+  DshHarnessLoginState,
+  DshHarnessSetApiKeyInput,
+  DshHarnessStatus,
+} from "./dshHarness.ts";
 import { ExternalLauncherError, LaunchEditorInput } from "./editor.ts";
 import {
   AuthAccessStreamError,
@@ -600,6 +607,19 @@ export const WS_METHODS = {
   providerInstallCancel: "provider.install.cancel",
   providerInstallSubscribe: "provider.install.subscribe",
   providerInstallRemove: "provider.install.remove",
+  providerDshStatus: "provider.dsh.status",
+  providerDshInstallStart: "provider.dsh.install.start",
+  providerDshInstallCancel: "provider.dsh.install.cancel",
+  providerDshInstallSubscribe: "provider.dsh.install.subscribe",
+  providerDshBind: "provider.dsh.bind",
+  providerDshPrepareApiKey: "provider.dsh.prepareApiKey",
+  providerDshSetApiKey: "provider.dsh.setApiKey",
+  providerDshClearApiKey: "provider.dsh.clearApiKey",
+  providerDshLoginStart: "provider.dsh.login.start",
+  providerDshLoginCancel: "provider.dsh.login.cancel",
+  providerDshLoginSubscribe: "provider.dsh.login.subscribe",
+  providerDshSignOut: "provider.dsh.signOut",
+  providerDshInstallRollback: "provider.dsh.install.rollback",
 
   vcsPull: "vcs.pull",
   vcsRefreshStatus: "vcs.refreshStatus",
@@ -1000,6 +1020,74 @@ const WsProviderInstallSubscribeRpc = Rpc.make(WS_METHODS.providerInstallSubscri
 
 const WsProviderInstallRemoveRpc = Rpc.make(WS_METHODS.providerInstallRemove, {
   payload: ProviderSetupInput,
+  success: ProviderInstallState,
+  error: ProviderSetupRpcError,
+});
+
+const WsProviderDshStatusRpc = Rpc.make(WS_METHODS.providerDshStatus, {
+  payload: Schema.Struct({}),
+  success: DshHarnessStatus,
+  error: ProviderSetupRpcError,
+});
+const WsProviderDshInstallStartRpc = Rpc.make(WS_METHODS.providerDshInstallStart, {
+  payload: Schema.Struct({}),
+  success: ProviderInstallState,
+  error: ProviderSetupRpcError,
+});
+const WsProviderDshInstallCancelRpc = Rpc.make(WS_METHODS.providerDshInstallCancel, {
+  payload: Schema.Struct({ operationId: TrimmedNonEmptyString }),
+  success: ProviderInstallState,
+  error: ProviderSetupRpcError,
+});
+const WsProviderDshInstallSubscribeRpc = Rpc.make(WS_METHODS.providerDshInstallSubscribe, {
+  payload: Schema.Struct({}),
+  success: ProviderInstallState,
+  error: ProviderSetupRpcError,
+  stream: true,
+});
+const WsProviderDshBindRpc = Rpc.make(WS_METHODS.providerDshBind, {
+  payload: DshHarnessBindInput,
+  success: DshHarnessStatus,
+  error: ProviderSetupRpcError,
+});
+const WsProviderDshPrepareApiKeyRpc = Rpc.make(WS_METHODS.providerDshPrepareApiKey, {
+  payload: DshHarnessInstanceInput,
+  success: DshHarnessStatus,
+  error: ProviderSetupRpcError,
+});
+const WsProviderDshSetApiKeyRpc = Rpc.make(WS_METHODS.providerDshSetApiKey, {
+  payload: DshHarnessSetApiKeyInput,
+  success: DshHarnessStatus,
+  error: ProviderSetupRpcError,
+});
+const WsProviderDshClearApiKeyRpc = Rpc.make(WS_METHODS.providerDshClearApiKey, {
+  payload: DshHarnessInstanceInput,
+  success: DshHarnessStatus,
+  error: ProviderSetupRpcError,
+});
+const WsProviderDshLoginStartRpc = Rpc.make(WS_METHODS.providerDshLoginStart, {
+  payload: DshHarnessInstanceInput,
+  success: DshHarnessLoginState,
+  error: ProviderSetupRpcError,
+});
+const WsProviderDshLoginCancelRpc = Rpc.make(WS_METHODS.providerDshLoginCancel, {
+  payload: DshHarnessInstanceInput,
+  success: DshHarnessLoginState,
+  error: ProviderSetupRpcError,
+});
+const WsProviderDshLoginSubscribeRpc = Rpc.make(WS_METHODS.providerDshLoginSubscribe, {
+  payload: DshHarnessInstanceInput,
+  success: DshHarnessLoginState,
+  error: ProviderSetupRpcError,
+  stream: true,
+});
+const WsProviderDshSignOutRpc = Rpc.make(WS_METHODS.providerDshSignOut, {
+  payload: DshHarnessInstanceInput,
+  success: DshHarnessStatus,
+  error: ProviderSetupRpcError,
+});
+const WsProviderDshInstallRollbackRpc = Rpc.make(WS_METHODS.providerDshInstallRollback, {
+  payload: Schema.Struct({}),
   success: ProviderInstallState,
   error: ProviderSetupRpcError,
 });
@@ -2833,6 +2921,19 @@ export const WsRpcGroup = RpcGroup.make(
   WsProviderInstallCancelRpc,
   WsProviderInstallSubscribeRpc,
   WsProviderInstallRemoveRpc,
+  WsProviderDshStatusRpc,
+  WsProviderDshInstallStartRpc,
+  WsProviderDshInstallCancelRpc,
+  WsProviderDshInstallSubscribeRpc,
+  WsProviderDshBindRpc,
+  WsProviderDshPrepareApiKeyRpc,
+  WsProviderDshSetApiKeyRpc,
+  WsProviderDshClearApiKeyRpc,
+  WsProviderDshLoginStartRpc,
+  WsProviderDshLoginCancelRpc,
+  WsProviderDshLoginSubscribeRpc,
+  WsProviderDshSignOutRpc,
+  WsProviderDshInstallRollbackRpc,
   WsServerUpdateServerRpc,
   WsServerGetNpmReleaseRpc,
   WsServerUpdateServerWithProgressRpc,

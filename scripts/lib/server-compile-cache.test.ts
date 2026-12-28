@@ -4,7 +4,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import { expect, it } from "vite-plus/test";
-import { cacheKey, seedPreparedCache } from "./server-compile-cache.ts";
+import { cacheKey, resolveBundledServerEntry, seedPreparedCache } from "./server-compile-cache.ts";
 
 it.each([
   { platform: "linux", hostArch: "x64", arch: 3, reason: "unexecutable target linux/arm64" },
@@ -254,7 +254,14 @@ it.each(["app"])(
           "-e",
           `import {generatePreparedServerCache} from ${JSON.stringify(helper)}; await generatePreparedServerCache(${JSON.stringify(producer)});`,
         ],
-        { encoding: "utf8" },
+        {
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            NODE_COMPILE_CACHE: undefined,
+            NODE_DISABLE_COMPILE_CACHE: undefined,
+          },
+        },
       );
       expect(stale.status).not.toBe(0);
       expect(stale.stderr).toContain("Ambiguous bundled CLI entry");
@@ -263,3 +270,149 @@ it.each(["app"])(
     }
   },
 );
+
+it("picks the unique application server chunk when another server-named chunk exists", () => {
+  const root = NodeFS.realpathSync(
+    NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-server-entry-")),
+  );
+  try {
+    NodeFS.writeFileSync(NodePath.join(root, "server-contracts.mjs"), "export const digest = 1;");
+    NodeFS.writeFileSync(
+      NodePath.join(root, "server-app.mjs"),
+      "export const layerApplication = {};",
+    );
+    expect(
+      resolveBundledServerEntry(root, [
+        "server-contracts.mjs",
+        "server-app.mjs",
+        "binCli-fixture.mjs",
+      ]),
+    ).toBe("server-app.mjs");
+  } finally {
+    NodeFS.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+const writeMultiChunkFixture = (resources: string, archive: string) => {
+  const dist = NodePath.join(resources, `${archive}.asar/apps/server/dist`);
+  NodeFS.mkdirSync(dist, { recursive: true });
+  NodeFS.writeFileSync(
+    NodePath.join(dist, "binCli-fixture.mjs"),
+    [
+      "import './chunk-hot.mjs';",
+      "import './chunk-dep.mjs';",
+      "export const answer = 42;",
+      "export const loadServer = () => import('./server-app.mjs');",
+    ].join("\n"),
+  );
+  NodeFS.writeFileSync(
+    NodePath.join(dist, "server-app.mjs"),
+    "import './chunk-dep.mjs';\nexport const layerApplication = {};\nexport const answer = 43;\n",
+  );
+  NodeFS.writeFileSync(NodePath.join(dist, "server-contracts.mjs"), "export const digest = 1;\n");
+  NodeFS.writeFileSync(NodePath.join(dist, "chunk-hot.mjs"), "export const hot = 1;\n");
+  NodeFS.writeFileSync(NodePath.join(dist, "chunk-dep.mjs"), "export const dep = 1;\n");
+};
+
+const generateCache = async (resources: string, platform?: string) => {
+  const { spawnSync } = await import("node:child_process");
+  const helper = new URL("./server-compile-cache.ts", import.meta.url).href;
+  const platformSetup =
+    platform === undefined
+      ? ""
+      : `Object.defineProperty(process, "platform", { value: ${JSON.stringify(platform)} });`;
+  const result = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `${platformSetup} import {generatePreparedServerCache} from ${JSON.stringify(helper)}; await generatePreparedServerCache(${JSON.stringify(resources)});`,
+    ],
+    {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        NODE_COMPILE_CACHE: undefined,
+        NODE_DISABLE_COMPILE_CACHE: undefined,
+      },
+    },
+  );
+  expect(result.status, result.stderr).toBe(0);
+};
+
+it("ships only the Windows CLI and application server cache entries", async () => {
+  const root = NodeFS.realpathSync(
+    NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-win-cache-")),
+  );
+  try {
+    const resources = NodePath.join(root, "resources");
+    writeMultiChunkFixture(resources, "app");
+    await generateCache(resources, "win32");
+    const prepared = NodePath.join(resources, "server-compile-cache");
+    const shipped = NodeFS.readdirSync(prepared).sort();
+    const manifest = JSON.parse(
+      NodeFS.readFileSync(NodePath.join(prepared, "manifest.json"), "utf8"),
+    );
+    expect(shipped.length).toBeLessThanOrEqual(5);
+    expect(shipped).toContain("manifest.json");
+    expect(manifest.entries.map((entry: { module: string }) => entry.module).sort()).toEqual([
+      "app.asar/apps/server/dist/binCli-fixture.mjs",
+      "app.asar/apps/server/dist/server-app.mjs",
+    ]);
+    expect(shipped).toEqual(
+      ["manifest.json", ...manifest.entries.map((entry: { file: string }) => entry.file)].sort(),
+    );
+    expect(manifest.entries).toHaveLength(2);
+  } finally {
+    NodeFS.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("keeps extra chunk caches on non-Windows hosts", async () => {
+  const root = NodeFS.realpathSync(
+    NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-linux-cache-")),
+  );
+  try {
+    const resources = NodePath.join(root, "resources");
+    writeMultiChunkFixture(resources, "app");
+    await generateCache(resources, "linux");
+    const prepared = NodePath.join(resources, "server-compile-cache");
+    const shipped = NodeFS.readdirSync(prepared);
+    const manifest = JSON.parse(
+      NodeFS.readFileSync(NodePath.join(prepared, "manifest.json"), "utf8"),
+    );
+    expect(manifest.entries.length).toBeGreaterThan(2);
+    expect(shipped.length).toBeGreaterThan(3);
+    expect(
+      manifest.entries.some((entry: { module: string }) => entry.module.endsWith("/chunk-hot.mjs")),
+    ).toBe(true);
+    expect(
+      manifest.entries.some((entry: { module: string }) =>
+        entry.module.endsWith("/server-app.mjs"),
+      ),
+    ).toBe(true);
+  } finally {
+    NodeFS.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("still rejects two application server chunks", () => {
+  const root = NodeFS.realpathSync(
+    NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-server-ambiguous-")),
+  );
+  try {
+    NodeFS.writeFileSync(
+      NodePath.join(root, "server-one.mjs"),
+      "export const layerApplication = {};",
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(root, "server-two.mjs"),
+      "export { layerApplication }; const layerApplication = {};",
+    );
+    expect(() => resolveBundledServerEntry(root, ["server-one.mjs", "server-two.mjs"])).toThrow(
+      "Ambiguous bundled server entry",
+    );
+  } finally {
+    NodeFS.rmSync(root, { recursive: true, force: true });
+  }
+});

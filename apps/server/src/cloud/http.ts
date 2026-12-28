@@ -21,6 +21,7 @@ import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 
 import { requireEnvironmentScope } from "../auth/http.ts";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import { ServerConfig } from "../config.ts";
 import * as ManagedLimits from "../policy/managedLimits.ts";
 import * as CloudLink from "./CloudLink.ts";
 import * as ConnectReachability from "./ConnectReachability.ts";
@@ -121,10 +122,20 @@ export const layer = HttpApiBuilder.group(
   Effect.fnUntraced(function* (handlers) {
     const cloudLink = yield* CloudLink.CloudLink;
     const reachability = yield* ConnectReachability.ConnectReachability;
+    const config = yield* ServerConfig;
+    const localOnlyManagement = config.t1DesktopCapability !== undefined;
+    const requireStandardLinkManagement = localOnlyManagement
+      ? Effect.fail(
+          new EnvironmentHttpForbiddenError({
+            message: "Manage this T1 computer from its local desktop settings.",
+          }),
+        )
+      : Effect.void;
     return handlers
       .handle("linkProof", ({ payload }) =>
         Effect.gen(function* () {
           yield* requireEnvironmentScope(AuthRelayConfigureScope);
+          yield* requireStandardLinkManagement;
           const proof = yield* toHttpError(cloudLink.linkProof(payload));
           yield* appendCloudCredentialResponseHeaders;
           return proof;
@@ -133,6 +144,7 @@ export const layer = HttpApiBuilder.group(
       .handle("relayConfig", ({ payload }) =>
         Effect.gen(function* () {
           yield* requireEnvironmentScope(AuthRelayConfigureScope);
+          yield* requireStandardLinkManagement;
           return yield* toHttpErrorOrUnavailable(cloudLink.applyRelayConfig(payload));
         }),
       )
@@ -142,6 +154,7 @@ export const layer = HttpApiBuilder.group(
           const state = yield* toHttpError(cloudLink.linkState());
           // Linking also writes relay preferences, so configure alone cannot finish it.
           const linkableHere =
+            !localOnlyManagement &&
             principal.scopes.has(AuthRelayConfigureScope) &&
             principal.scopes.has(AuthRelayWriteScope);
           return { ...state, linkableHere };
@@ -152,6 +165,7 @@ export const layer = HttpApiBuilder.group(
       )
       .handle("unlink", () =>
         requireEnvironmentScope(AuthRelayWriteScope).pipe(
+          Effect.andThen(requireStandardLinkManagement),
           Effect.andThen(toHttpError(cloudLink.unlink())),
         ),
       )

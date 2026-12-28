@@ -1637,6 +1637,60 @@ export function createServerEnvironmentAtoms<R, E>(
       label: "environment-data:provider:install-remove",
       tag: WS_METHODS.providerInstallRemove,
     }),
+    dshHarnessStatus: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:provider:dsh-status",
+      tag: WS_METHODS.providerDshStatus,
+    }),
+    startDshHarnessInstall: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:provider:dsh-install-start",
+      tag: WS_METHODS.providerDshInstallStart,
+    }),
+    cancelDshHarnessInstall: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:provider:dsh-install-cancel",
+      tag: WS_METHODS.providerDshInstallCancel,
+    }),
+    dshHarnessInstallState: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
+      label: "environment-data:provider:dsh-install-state",
+      tag: WS_METHODS.providerDshInstallSubscribe,
+      idleTtlMs: 0,
+    }),
+    bindDshHarness: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:provider:dsh-bind",
+      tag: WS_METHODS.providerDshBind,
+    }),
+    prepareDshHarnessApiKey: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:provider:dsh-prepare-api-key",
+      tag: WS_METHODS.providerDshPrepareApiKey,
+    }),
+    setDshHarnessApiKey: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:provider:dsh-set-api-key",
+      tag: WS_METHODS.providerDshSetApiKey,
+    }),
+    clearDshHarnessApiKey: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:provider:dsh-clear-api-key",
+      tag: WS_METHODS.providerDshClearApiKey,
+    }),
+    startDshHarnessLogin: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:provider:dsh-login-start",
+      tag: WS_METHODS.providerDshLoginStart,
+    }),
+    cancelDshHarnessLogin: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:provider:dsh-login-cancel",
+      tag: WS_METHODS.providerDshLoginCancel,
+    }),
+    dshHarnessLoginState: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
+      label: "environment-data:provider:dsh-login-state",
+      tag: WS_METHODS.providerDshLoginSubscribe,
+      idleTtlMs: 0,
+    }),
+    signOutDshHarness: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:provider:dsh-sign-out",
+      tag: WS_METHODS.providerDshSignOut,
+    }),
+    rollbackDshHarnessInstall: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:provider:dsh-install-rollback",
+      tag: WS_METHODS.providerDshInstallRollback,
+    }),
     // Short-lived so opening a mode picker shows a setting changed a moment ago.
     providerRuntimeModeLimits: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:server:provider-runtime-mode-limits",

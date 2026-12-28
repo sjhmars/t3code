@@ -4,6 +4,7 @@ import {
   deriveAuthClientMetadata,
   isDirectRouteRequest,
   isTailscalePeerRequest,
+  isTrustedLocalManageRequest,
   resolveSessionCookieName,
 } from "./utils.ts";
 
@@ -149,5 +150,36 @@ describe("session cookie isolation", () => {
     expect(first).toMatch(/^t3_session_[a-f0-9]{12}$/);
     expect(second).toMatch(/^t3_session_[a-f0-9]{12}$/);
     expect(first).not.toBe(second);
+  });
+});
+
+describe("isTrustedLocalManageRequest", () => {
+  it.each([
+    { route: "loopback", peer: "127.0.0.1", headers: {}, subject: undefined, allowed: true },
+    {
+      route: "desktop bootstrap",
+      peer: "203.0.113.7",
+      headers: {},
+      subject: "desktop-bootstrap",
+      allowed: true,
+    },
+    { route: "LAN peer", peer: "192.168.1.20", headers: {}, subject: undefined, allowed: false },
+    {
+      route: "forwarded loopback",
+      peer: "127.0.0.1",
+      headers: { "x-forwarded-for": "203.0.113.7" },
+      subject: undefined,
+      allowed: false,
+    },
+    {
+      route: "T3 Connect tunnel",
+      peer: "127.0.0.1",
+      headers: { "cf-ray": "8f1-SJC" },
+      subject: undefined,
+      allowed: false,
+    },
+  ])("$route local manage: $allowed", ({ peer, headers, subject, allowed }) => {
+    const request = { headers, source: { remoteAddress: peer } } as never;
+    expect(isTrustedLocalManageRequest(request, subject)).toBe(allowed);
   });
 });

@@ -183,6 +183,27 @@ export const updateHostRequestIfCurrent = Effect.fn("cloud.host_enrollment.updat
   );
 });
 
+/** The displayed request ID makes a late desktop cancellation harmless. */
+export const cancelDesktopHostRequest = Effect.fnUntraced(function* (requestId: string) {
+  return yield* withHostRequestLock(
+    Effect.gen(function* () {
+      const request = yield* readActive(requestId);
+      if (request === null) return "stale" as const;
+      const status = yield* cancelHostRequest(request).pipe(
+        Effect.map((view) => view.status),
+        Effect.catchTags({
+          HostEnrollmentRefusedError: (error) =>
+            error.status !== null ? Effect.succeed(error.status) : Effect.fail(error),
+        }),
+      );
+      if (!isActiveHostRequestStatus(status) && status !== "linked") {
+        yield* writeLocalHostRequest({ ...request, status, lastError: null });
+      }
+      return status;
+    }),
+  );
+});
+
 /**
  * Runs `install` only while `requestId` is still the open request, then marks it linked. The lock
  * makes this the one activation: unlink or cancel either finishes first and wins, or waits.

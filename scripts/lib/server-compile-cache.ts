@@ -143,6 +143,22 @@ export function enablePreparedServerCache(entry: string, cacheRoot: string): boo
   }
 }
 
+const LAYER_APPLICATION_EXPORT =
+  /(?:\bexport\s*\{[^}]*\blayerApplication\b|\bexport\s+(?:async\s+)?(?:const|let|var|function|class)\s+layerApplication\b)/;
+
+/** 在多个 server-*.mjs 里选出真正的应用入口，夹具只有一个候选时仍可用。 */
+export function resolveBundledServerEntry(dist: string, files: ReadonlyArray<string>): string {
+  const candidates = files.filter((file) => /^server-.*\.mjs$/.test(file));
+  if (candidates.length === 0) throw new Error("Missing bundled server entry");
+  const application = candidates.filter((file) =>
+    LAYER_APPLICATION_EXPORT.test(NodeFS.readFileSync(NodePath.join(dist, file), "utf8")),
+  );
+  if (application.length === 1) return application[0]!;
+  if (application.length > 1) throw new Error("Ambiguous bundled server entry");
+  if (candidates.length === 1) return candidates[0]!;
+  throw new Error("Ambiguous bundled server entry");
+}
+
 export async function generatePreparedServerCache(resourcesInput: string): Promise<void> {
   const resources = NodeFS.realpathSync(resourcesInput);
   const prepared = NodePath.join(resources, "server-compile-cache");
@@ -159,23 +175,21 @@ export async function generatePreparedServerCache(resourcesInput: string): Promi
   if (clis.length > 1) throw new Error("Ambiguous bundled CLI entry");
   const cli = clis[0];
   if (!cli) throw new Error("Missing bundled server CLI");
-  const servers = files.filter((file) => /^server-.*\.mjs$/.test(file));
-  if (servers.length > 1) throw new Error("Ambiguous bundled server entry");
-  const server = servers[0];
-  if (!server) throw new Error("Missing bundled server entry");
+  const server = resolveBundledServerEntry(dist, files);
   await import(NodeURL.pathToFileURL(NodePath.join(dist, cli)).href);
   // The CLI loads the server dynamically; importing its declarative layers does not launch them.
   await import(NodeURL.pathToFileURL(NodePath.join(dist, server)).href);
   NodeModule.flushCompileCache();
   const active = NodeModule.getCompileCacheDir()!;
-  const entries = files
-    .filter((file) => file.endsWith(".mjs"))
-    .flatMap((file) => {
-      const key = cacheKey(active, NodePath.join(dist, file));
-      if (!NodeFS.existsSync(NodePath.join(active, key))) return [];
-      NodeFS.copyFileSync(NodePath.join(active, key), NodePath.join(prepared, key));
-      return [{ module: `${archive}/apps/server/dist/${file}`, file: key }];
-    });
+  // Windows NSIS 按文件数计安装成本；只预热 CLI 和真正的 server 入口，其余分块留给运行时编译。
+  const shipAllChunks = process.platform !== "win32";
+  const shipNames = shipAllChunks ? files.filter((file) => file.endsWith(".mjs")) : [cli, server];
+  const entries = shipNames.flatMap((file) => {
+    const key = cacheKey(active, NodePath.join(dist, file));
+    if (!NodeFS.existsSync(NodePath.join(active, key))) return [];
+    NodeFS.copyFileSync(NodePath.join(active, key), NodePath.join(prepared, key));
+    return [{ module: `${archive}/apps/server/dist/${file}`, file: key }];
+  });
   if (![cli, server].every((file) => entries.some((entry) => entry.module.endsWith(`/${file}`))))
     throw new Error("Packaged engine cache key format is unsupported");
   NodeFS.writeFileSync(
@@ -183,4 +197,13 @@ export async function generatePreparedServerCache(resourcesInput: string): Promi
     JSON.stringify({ format: 1, runtime: runtimeIdentity(), entries }),
   );
   NodeFS.rmSync(active, { recursive: true });
+  if (!shipAllChunks) {
+    const keep = new Set(["manifest.json", ...entries.map((entry) => entry.file)]);
+    for (const name of NodeFS.readdirSync(prepared)) {
+      if (!keep.has(name))
+        NodeFS.rmSync(NodePath.join(prepared, name), { recursive: true, force: true });
+    }
+    if (NodeFS.readdirSync(prepared).length > 5)
+      throw new Error("Windows prepared server cache exceeds the packaged file budget");
+  }
 }

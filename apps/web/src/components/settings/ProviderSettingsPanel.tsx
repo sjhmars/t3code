@@ -126,6 +126,8 @@ import { UsageProviderSettings } from "./UsageProviderSettings";
 import { ProviderSetupSection, readAntigravityAuthMethod } from "./ProviderSetupSection";
 import { ProviderAuthenticationSection } from "./ProviderAuthenticationSection";
 import { CodexSetupSection, CodexManagedRuntimeFields } from "./CodexSetupSection";
+import { DshSetupSection } from "./DshSetupSection";
+import { isManagedDshInstance } from "@t3tools/client-runtime/dsh-harness";
 import { getProviderReinstallCommand } from "./providerStatus";
 import { providerClients } from "./providerDriverMeta";
 import { useSearchableSetting } from "./settingsSearch";
@@ -1272,6 +1274,12 @@ function ProviderInstanceRow({
             }
             displayName={driverOption?.label ?? "Antigravity"}
             managedRuntime
+          />
+        ) : mode === "editor" && isManagedDshInstance(instance) ? (
+          <DshSetupSection
+            environmentId={environmentId}
+            instanceId={instanceId}
+            readOnly={readOnly}
           />
         ) : mode === "editor" && codexSetupMode === "managed" ? (
           <CodexSetupSection

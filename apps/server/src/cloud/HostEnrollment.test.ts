@@ -227,3 +227,17 @@ it.effect("resets the fast-poll window when a request is replaced after 30 minut
     assert.deepEqual(sleeps, [10_000, 60_000, 10_000, 10_000]);
   }).pipe(Effect.provide(makeLayer(relay)));
 });
+
+it.effect("desktop cancellation only touches the request ID the local user saw", () => {
+  const relay = makeFakeRelay();
+  return Effect.gen(function* () {
+    yield* create;
+    const count = relay.state.requests;
+    assert.strictEqual(yield* HostEnrollment.cancelDesktopHostRequest(SECOND_REQUEST_ID), "stale");
+    assert.strictEqual(relay.state.requests, count);
+    assert.strictEqual((yield* HostEnrollment.readLocalHostRequest)?.requestId, REQUEST_ID);
+    relay.state.status = "cancelled";
+    assert.strictEqual(yield* HostEnrollment.cancelDesktopHostRequest(REQUEST_ID), "cancelled");
+    assert.strictEqual((yield* HostEnrollment.readLocalHostRequest)?.status, "cancelled");
+  }).pipe(Effect.provide(makeLayer(relay)));
+});

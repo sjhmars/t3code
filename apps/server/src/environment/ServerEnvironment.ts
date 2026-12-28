@@ -398,7 +398,9 @@ export const make = Effect.gen(function* () {
         });
       return {
         ...baseDescriptor,
-        label: name || machineLabel,
+        label:
+          name ||
+          (serverConfig.t1DesktopCapability === undefined ? machineLabel : `T1 · ${machineLabel}`),
         platform: {
           os: platformOs(hostPlatform),
           arch: platformArch(hostArchitecture),
