@@ -2,14 +2,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import {
-  catalog,
-  mergeCatalog,
-  resolve,
-  applyRepair,
-  checks,
-  editable,
-} from "./resolve-conflicts.mjs";
+import { catalog, mergeCatalog, clean, checks, editable } from "./resolve-conflicts.mjs";
 
 export const marker = ".github/t3-upstream-revision";
 export const official = "https://github.com/pingdotgg/t3code.git";
@@ -84,7 +77,7 @@ function validPath(path) {
 }
 const same = (a, b) => a?.mode === b?.mode && a?.id === b?.id;
 const regular = (file) => file?.mode === "100644";
-function mergeFile(db, dir, path, files, answers, pending) {
+function mergeFile(db, dir, path, files, pending) {
   for (const f of files) if (f.size > 4 * 1024 * 1024) return null;
   let texts;
   try {
@@ -124,7 +117,9 @@ function mergeFile(db, dir, path, files, answers, pending) {
   );
   const merged = utf8.decode(result.stdout);
   if (result.status === 0) return merged;
-  return resolve(path, merged, answers, pending);
+  if (!editable(path) || !texts.every(clean)) return null;
+  pending.set(path, { path, base: texts[0], local: texts[1], upstream: texts[2] });
+  return merged;
 }
 
 function validate(db, base, target, output, policy) {
@@ -226,7 +221,7 @@ export function assemble(db, head, upstream, state = {}, policy = checks) {
         result.merged.push(path);
         continue;
       }
-      const answers = state.answers ?? {};
+
       const prior = result.pending.size;
       if (!h || !u || !b) {
         if (!editable(path) || [h, u, b].some((f) => f && f.size > 240000)) {
@@ -235,21 +230,24 @@ export function assemble(db, head, upstream, state = {}, policy = checks) {
         }
         const read = (f) => (f ? db.blob(f.id) : null);
         const data = { local: read(h), base: read(b), upstream: read(u) };
-        const choice = Object.values(data).some((s) => s?.includes("\0"))
-          ? null
-          : resolve(path, data, answers, result.pending, true);
-        if (!choice) {
-          result.block(path, "manual deletion/addition required");
+        if (!Object.values(data).every((v) => v === null || clean(v))) {
+          result.block(path, "unsafe conflict content");
           continue;
         }
-        updates.set(
-          path,
-          choice.content === null ? undefined : { mode: "100644", id: db.hash(choice.content) },
-        );
-        if (result.pending.size === prior) result.merged.push(path);
+        result.pending.set(path, { path, ...data });
+        const side = (v) => (v === null ? "(deleted)\n" : v.endsWith("\n") ? v : v + "\n");
+        const marked =
+          "<<<<<<< local\n" +
+          side(data.local) +
+          "||||||| base\n" +
+          side(data.base) +
+          "=======\n" +
+          side(data.upstream) +
+          ">>>>>>> upstream\n";
+        updates.set(path, { mode: "100644", id: db.hash(marked) });
         continue;
       }
-      const merged = mergeFile(db, dir, path, [b, h, u], answers, result.pending);
+      const merged = mergeFile(db, dir, path, [b, h, u], result.pending);
       if (merged === null) {
         result.block(path, "overlapping edits require manual review");
         continue;
@@ -257,14 +255,26 @@ export function assemble(db, head, upstream, state = {}, policy = checks) {
       if (merged !== db.blob(h.id)) updates.set(path, { mode: h.mode, id: db.hash(merged) });
       if (result.pending.size === prior) result.merged.push(path);
     }
-    if (result.blocked.length || result.pending.size) return result;
-    if ((state.repairs?.length ?? 0) > 3) throw new Error("Repair round limit exceeded");
-    for (const edit of state.repairs ?? []) {
-      const file = updates.has(edit.path) ? updates.get(edit.path) : ours.get(edit.path);
-      if (!result.changed.has(edit.path) || !regular(file))
-        throw new Error("Unrelated repair target");
-      const content = applyRepair(db.blob(file.id), edit);
-      updates.set(edit.path, { mode: file.mode, id: db.hash(content) });
+    if (result.blocked.length) return result;
+    // Agent edits are untrusted even when restored from an artifact.
+    for (const [path, content] of Object.entries(state.files ?? {})) {
+      const file = updates.has(path) ? updates.get(path) : ours.get(path);
+      const conflict = result.pending.get(path);
+      const deletion =
+        content === null && conflict && (conflict.local === null || conflict.upstream === null);
+      if (
+        !validPath(path) ||
+        !editable(path) ||
+        !regular(file) ||
+        (!deletion && (!clean(content) || Buffer.byteLength(content) > 2000000))
+      )
+        throw new Error("Invalid agent change: " + path);
+      if (content !== null && !content.trim() && !deletion)
+        throw new Error("Empty replacement: " + path);
+      if (conflict && result.pending.delete(path)) result.merged.push(path);
+      if (!result.changed.has(path) || sensitive.test(path)) result.review.add(path);
+      result.changed.add(path);
+      updates.set(path, deletion ? undefined : { mode: file.mode, id: db.hash(content) });
     }
     updates.set(marker, { mode: "100644", id: db.hash(upstream + "\n") });
     db.git(["read-tree", head], index);
@@ -282,7 +292,10 @@ export function assemble(db, head, upstream, state = {}, policy = checks) {
       if (!same(target.get(path), expected))
         result.block(path, "unexpected path or object in candidate");
     }
-    validate(db, ours, target, result, policy);
+    if (result.pending.size) {
+      result.draft = result.tree;
+      result.tree = null;
+    } else validate(db, ours, target, result, policy);
     return result;
   } finally {
     NodeFS.rmSync(dir, { recursive: true, force: true });

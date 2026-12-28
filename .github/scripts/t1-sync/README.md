@@ -1,23 +1,21 @@
-# T1 每日上游同步
+# T1 每日同步
 
-在 [T1_RULES.md](../../T1_RULES.md) 用中文维护需要保留的功能。允许 AI 适配重构。新增功能时也建议补充自动化测试。[t1-protection.json](./t1-protection.json) 仅列出回归测试和必须运行的 Git 测试用例。
+[Sync T3 upstream](../../workflows/sync-t3-upstream.yml) 仅在 sjhmars/t3code 的 main 上运行。每天北京时间 03:17 调度，GitHub 可能延后启动。无更新时跳过 Harness、构建和付费调用。保留 [功能规则](../../T1_RULES.md)、上次同步标记、翻译合并与工作流排除。上游修改已移除的 FeatureUsage.ts 时保留删除。
 
-## 启用
+## 上线
 
-1. 在 [Sync T3 upstream](https://github.com/sjhmars/t3code/actions/workflows/sync-t3-upstream.yml) 选 main，手动运行 dry-run。默认不写入仓库，也不发送代码。每天按北京时间 03:17 调度，实际启动时间可能延后。
-2. 在 [Environments](https://github.com/sjhmars/t3code/settings/environments) 创建 `t1-sync-ai` 环境，限制部署分支为 main。把专用密钥放在该环境的 `DEEPSEEK_API_KEY` Secret。
-3. 确认允许向 DeepSeek 发送冲突代码、诊断及测试后的代码差异片段后，在 [Actions Variables](https://github.com/sjhmars/t3code/settings/variables/actions) 设置 `T1_SYNC_AI_ENABLED=true`。手动选择 dry-run 并同时勾选 allow_dry_ai 和 probe 可用合成代码测试一次。仅勾选 allow_dry_ai 会使用真实冲突，可能计费。定时预演不调用模型。
-4. 仓库变量 `T1_SYNC_MODE` 默认 dry-run。review 模式将验证通过的更新推到审核分支并创建草稿 PR，需要在 [Actions 设置](https://github.com/sjhmars/t3code/settings/actions) 允许创建 PR。auto 模式在验证通过后直接快进 main，涉及权限、依赖、测试、执行脚本、疑似恢复遥测或后台抓取等敏感修改仍走审核。手动模式只能降低权限。off 暂停后续同步，必要时另行取消正在运行的任务。
+当前版本在 sync.mjs 中将模式上限锁在 dry-run。通过下列验证后才可另行放开。仓库变量 T1_SYNC_MODE 支持 off、dry-run、review、auto，手动运行只能降低权限。off 不影响已经启动的任务。
 
-## AI 如何工作
+1. 保留仅限 main 的环境 t1-sync-ai，环境密钥 DEEPSEEK_API_KEY，仓库变量 T1_SYNC_AI_ENABLED=true。默认模型 deepseek-flash。不要将密钥写到仓库或缓存中。
+2. 先在 main 选择 dry-run，同时勾选 allow_dry_ai 和 probe。只验证合成文件的跨文件编辑和会话续接。
+3. 真实预演选择 dry-run，只勾选 allow_dry_ai。模型工具可读取筛选后的仓库源码、三方冲突信息和诊断，相关内容可能发往 DeepSeek。未授权的预演不调用模型。探针和预演都不会推送。
+4. 验证发布演练、构建、功能检查及只读复核通过后，先开放 review，再根据结果启用 auto。敏感变化和额外关联文件改动仍走草稿 PR。必须允许 Actions 创建 PR。运行过程中 main 前进时停止，禁止强推。回退先置 off 并取消正在执行的作业，然后撤销改造提交。若要撤销已经发布的同步，请同时撤销同步标记。
 
-- 固定 fork、上次同步标记和官方 main 的提交。先做 Git 三方合并。上游工作流不导入，上游不能改写规则、同步脚本和进度标记。T1 已删除的 `FeatureUsage.ts` 遇到上游修改时保持删除。无冲突时跳过 AI 解冲突，启用 AI 后仍会进行最终复核。
-- 每个文件按顺序分批处理，每批最多 4 个冲突块，包含规则、相对路径、三方冲突和相邻上下文。删除或新增冲突可能包含整个文件。只根据输出替换指定冲突块，不执行模型命令。凭据特征过滤不能保证检出所有机密，请勿在仓库中提交密钥。
-- 兼容带说明字段、Markdown 代码围栏、单块选择和等价的 Git 两侧名称。仅当一侧文件缺失时，`null` 或 `delete` 才可表示选择已删除的一侧。每批首次请求后最多再调用 5 次。空白、非法 JSON、截断、字段或数量不符时，带上具体原因要求重答。多块连续两次响应格式错误后逐块请求，拆分也占用本批剩余次数。修复请求同样最多纠错 5 次。人工判断、安全检查失败、HTTP 错误、网络故障、预算不足直接停止。日志显示文件、块位置、预期数量及可识别的实际数量，不记录原始回答。
-- 初次合并任务将通过校验的回答加密保存到 GitHub Actions 缓存，失败时也尝试保存。相同 fork 提交和密钥下按文件路径及冲突内容匹配，命中后再次校验，继续完整构建和测试。缓存被清除、工作被取消或超过任务时限时，可能需要重新请求。预演探针和后续编译修复不使用该缓存。
-- 模型固定为 `deepseek-flash`。可选仓库变量 `T1_SYNC_BUDGET_CNY` 默认每次运行 5 元。根据 [DeepSeek 官方价格](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/) 按输入 2 元、输出 8 元每百万 token 保守预估。每次调用前预留输入和最大输出费用，调用后按用量累计。估算不等同于平台账单硬上限。格式纠错会累计费用。每次运行独立计算预算，重新请求会再次计费。每次请求限时 120 秒，AI 任务限时 25 分钟，单份请求数据上限 240000 字节。
-- [可复用的验证流程](../../workflows/t1-sync-round.yml) 无独立定时器。每轮在无模型密钥和发布权限的独立任务中重建候选，安装锁定依赖，编译桌面端，执行 T1 专项测试、国际化和变更检查。编译或测试失败后可向模型发送筛选后的日志和本次变更中的相关源码，每轮只允许精确替换一处，最多追加三轮完整验证。失败的候选补丁保留 5 天，含源码，请勿未经核对直接应用。
-- 允许 AI 且有候选通过全部检查后，独立只读任务按已测试的 Git 树复核一次，使用相同预算。发送通过用例数、测试清单和经筛选的代码差异，优先复核修复、冲突和双方改动，最多 80 个文件，长差异会截断。即使无冲突也会计费。模型不执行代码，不代替真机验收。结果不明确或发现功能回归时停止发布，查看 audit 摘要。未授权的预演和探针不做复核。
-- 不能确定的合并、二进制冲突、测试文件冲突、无法定位的故障、超预算、超出传输限制或验证失败时，查看运行摘要和日志。主分支与进度标记保持原样。发布任务用原始受信版本重新生成候选，核对已测试的 Git 树和远端 main，禁止强制推送。回滚时同时撤销代码和同步标记。
+## 运行机制
 
-本地离线测试使用 `node --test .github/scripts/t1-sync/sync.test.mjs`。
+- [官方 Headless](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/bundle/headless/README.md) 及语法工具单独锁版本。缓存 npm 包，恢复后仍按 lock 校验安装。验证任务单独缓存 pnpm store。禁止缓存 API Key、DSH_HOME 和会话事件。
+- 工作者在无外网 Docker 容器内运行。只允许回环网关通过挂载的临时套接字转发 DeepSeek Messages 请求。真实密钥保留在宿主进程。工作区没有 .git、项目依赖或发布令牌。冲突输入、测试输出和仓库内容都视为不可信。只允许编辑已有业务文件，受保护文件、未决冲突和未经授权的删除会被拒绝。凭据特征检测不能保证识别所有敏感数据。
+- 每次运行 T1_SYNC_BUDGET_CNY 默认 5 元。按 [官方价格](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/) 的高峰费率估算，输入含缓存按 2 元、输出按 8 元每百万 token。请求前保守预留，流结束按使用量累计。合并与修复最多使用预算的 85%，其余留给复核。费用不可核算时停止。估算不等于服务商硬限额，重跑会重新计费。
+- 同一任务内续接会话，允许一次修改多个关联文件，先用 Babel 和 TypeScript 定位语法和状态自引用错误。外部验证失败时新任务继承文件差异和过滤后的诊断，最多追加五轮修复。每次模型运行有独立超时。只传递有摘要校验的候选文件修改，不传递原始会话。
+- 独立无密钥、无写权限的验证任务运行桌面构建、[专项测试](./t1-protection.json)、国际化及变更检查。通过后在新只读会话中复核测试报告和最多 100 个重点差异，较长差异会截断。复核不能替代手机真机、外部登录和 Windows 安装验收。发布前重新计算 Git 树并核对已测试、已复核的版本。
+- 查看运行摘要及失败阶段。验证失败的候选补丁和用于跨任务传递的源码改动保留五天，可能包含仓库源码。不要直接执行未验证补丁。离线测试使用 `node --test .github/scripts/t1-sync/sync.test.mjs`。

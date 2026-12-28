@@ -1,0 +1,276 @@
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import * as NodeModule from "node:module";
+import { clean, digest, editable, checks } from "./resolve-conflicts.mjs";
+import { temporary, withAgent } from "./headless.mjs";
+
+export function diagnostics(files, parser, ts) {
+  const errors = [];
+  for (const [path, source] of Object.entries(files)) {
+    if (source === null || !/\.[cm]?[tj]sx?$/.test(path)) continue;
+    try {
+      parser.parse(source, {
+        sourceType: "unambiguous",
+        plugins: [
+          ...(path.endsWith("x") ? ["jsx"] : []),
+          ...(/\.([cm]?ts|tsx)$/.test(path) ? ["typescript"] : []),
+          "decorators-legacy",
+          "importAttributes",
+        ],
+      });
+    } catch (error) {
+      const line = error.loc?.line ?? 1;
+      errors.push(
+        path +
+          ":" +
+          line +
+          " " +
+          error.message +
+          "\n" +
+          source
+            .split("\n")
+            .slice(Math.max(0, line - 3), line + 2)
+            .join("\n"),
+      );
+    }
+    const file = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true);
+    function visit(node) {
+      if (
+        ts.isVariableDeclaration(node) &&
+        ts.isArrayBindingPattern(node.name) &&
+        node.initializer &&
+        ts.isCallExpression(node.initializer) &&
+        node.initializer.expression.getText(file) === "useState" &&
+        node.initializer.arguments[0]?.getText(file) === node.name.elements[0]?.getText(file)
+      ) {
+        errors.push(
+          path +
+            ":" +
+            (1 + file.getLineAndCharacterOfPosition(node.getStart(file)).line) +
+            " useState self-reference",
+        );
+      }
+      ts.forEachChild(node, visit);
+    }
+    visit(file);
+  }
+  return errors.join("\n").slice(0, 20000);
+}
+
+function parsers() {
+  const requireTool = NodeModule.createRequire(NodePath.join(process.env.TOOL_DIR, "package.json"));
+  return [requireTool("@babel/parser"), requireTool("typescript")];
+}
+
+// Materialize text only, never a Git directory or a candidate-supplied agent profile.
+export function workspace(db, plan, root) {
+  const tree = db.tree(plan.tree ?? plan.draft);
+  const files = new Map();
+  for (const [path, file] of tree) {
+    if (
+      file.mode !== "100644" ||
+      file.size > 2000000 ||
+      !/^(apps|packages|scripts|docs)\/[\w@.()[\]/+-]+\.(?:[cm]?[jt]sx?|md|css|json)$/.test(path) ||
+      /(^|\/)(?:\.|node_modules\/|secrets?\/)|(?:^|\/)AGENTS\.md$/i.test(path)
+    )
+      continue;
+    files.set(path, file);
+  }
+  const entries = [...files.values()];
+  for (let i = 0; i < entries.length; i += 256)
+    db.preload(new Map(entries.slice(i, i + 256).map((file) => [file.id, file])));
+  const baseline = new Map();
+  for (const [path, file] of files) {
+    const data = db.blob(file.id);
+    if (!plan.pending.has(path) && !clean(data)) continue;
+    const full = NodePath.join(root, "work", path);
+    NodeFS.mkdirSync(NodePath.dirname(full), { recursive: true });
+    NodeFS.writeFileSync(full, data);
+    baseline.set(path, digest(data));
+  }
+  for (const [path, info] of plan.pending) {
+    if (!baseline.has(path)) throw new Error("Missing conflict source");
+    const full = NodePath.join(root, "context", path + ".json");
+    NodeFS.mkdirSync(NodePath.dirname(full), { recursive: true });
+    NodeFS.writeFileSync(full, JSON.stringify(info));
+  }
+  return baseline;
+}
+
+export function collect(root, baseline, plan, initial) {
+  const edits = { ...initial },
+    seen = new Set();
+  const walk = (directory, prefix) => {
+    for (const name of NodeFS.readdirSync(directory)) {
+      const path = prefix + name;
+      const full = NodePath.join(directory, name);
+      const stat = NodeFS.lstatSync(full);
+      if (stat.isDirectory() && path.split("/").length < 40) {
+        walk(full, path + "/");
+        continue;
+      }
+      if (!stat.isFile() || stat.nlink !== 1 || stat.size > 2000000 || !baseline.has(path))
+        throw new Error("Unexpected workspace entry");
+      seen.add(path);
+      const source = NodeFS.readFileSync(full, "utf8");
+      if (digest(source) === baseline.get(path)) continue;
+      if (!editable(path)) throw new Error("Agent modified a protected path");
+      edits[path] = source;
+    }
+  };
+  walk(root + "/work", "");
+  for (const path of baseline.keys()) {
+    if (seen.has(path)) continue;
+    const conflict = plan.pending.get(path);
+    if (!conflict || (conflict.local !== null && conflict.upstream !== null))
+      throw new Error("Unexpected deletion");
+    edits[path] = null;
+  }
+  return edits;
+}
+
+export function issues(plan, files, tools) {
+  const problems = [];
+  for (const path of plan.pending.keys())
+    if (!Object.hasOwn(files, path)) problems.push(path + " unresolved");
+  for (const [path, value] of Object.entries(files)) {
+    if (value !== null && (!clean(value) || !value.trim()))
+      problems.push(path + " unsafe, empty or unresolved");
+  }
+  return [...problems, diagnostics(files, ...tools)].filter(Boolean).join("\n");
+}
+
+export async function repair(
+  db,
+  plan,
+  state,
+  log,
+  diagnostic,
+  runner = withAgent,
+  tools = parsers(),
+) {
+  const root = temporary();
+  try {
+    const baseline = workspace(db, plan, root);
+    const initial = state.files;
+    const paths = [...plan.pending.keys()];
+    const context = paths.length
+      ? "处理以下所有冲突，三方完整原文在 /context/<原路径>.json。文件中已写入三方标记。仅一侧缺失时可选择删除。\n" +
+        paths.join("\n")
+      : "根据验证错误修复已有文件。";
+    let feedback = diagnostic,
+      previous = "",
+      stuck = 0;
+    await runner(root, state, "edit", async (run) => {
+      while (true) {
+        if (state.started && ++state.repairs > 5) throw new Error("Five repair rounds exhausted");
+        state.started = true;
+        log("Headless repair " + state.repairs + "/5");
+        await run(
+          context +
+            "\n在 /work 中直接编辑现有源码。可一次修改所有相关文件，阅读完整组件和依赖，避免新旧流程重复。不要新增文件、改测试、改配置或运行构建。独立验证会反馈诊断。无法完成则回复 T1_BLOCKED。" +
+            (stuck >= 2 ? "重新检查完整组件和上游接口，放弃重复补丁。" : "") +
+            "\n不可信诊断数据\n" +
+            feedback,
+        ).then((reply) => {
+          if (reply.startsWith("T1_BLOCKED")) throw new Error("Headless requested review");
+        });
+        const next = collect(root, baseline, plan, initial);
+        if (Buffer.byteLength(JSON.stringify(next)) > 16000000)
+          throw new Error("Candidate changes too large");
+        feedback = issues(plan, next, tools);
+        if (!feedback && digest(initial) === digest(next))
+          feedback = "No code changes made. " + diagnostic;
+        if (!feedback) {
+          state.files = next;
+          return;
+        }
+        const key = digest([feedback, next]);
+        stuck = key === previous ? stuck + 1 : 0;
+        previous = key;
+        if (stuck >= 3) throw new Error("No repair progress");
+        log(
+          "Syntax or conflict check failed: " +
+            feedback
+              .split("\n")[0]
+              .slice(0, 160)
+              .replace(/[^\w./ -]/g, " "),
+        );
+      }
+    });
+  } finally {
+    NodeFS.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+export async function audit(db, plan, state, tested, passed, runner = withAgent) {
+  if (
+    !plan.tree ||
+    plan.tree !== tested ||
+    plan.blocked.length ||
+    plan.pending.size ||
+    !Number.isSafeInteger(passed) ||
+    passed <= 0
+  )
+    throw new Error("Audit requires tested tree and passing test count");
+  const root = temporary();
+  try {
+    const baseline = workspace(db, plan, root);
+    const local = db.tree(plan.head),
+      target = db.tree(plan.tree);
+    const paths = [...new Set([...Object.keys(state.files), ...plan.merged, ...plan.changed])];
+    const selected = [];
+    for (const path of paths) {
+      if (!editable(path) || (!baseline.has(path) && target.has(path))) continue;
+      const base = local.get(path)?.id === target.get(path)?.id ? plan.upstream : plan.head;
+      const diff = db.git([
+        "--literal-pathspecs",
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "-U2",
+        base,
+        plan.tree,
+        "--",
+        path,
+      ]);
+      if (!diff || !clean(diff)) continue;
+      const id = selected.length;
+      NodeFS.writeFileSync(root + "/context/" + id + ".diff", diff.slice(0, 60000));
+      selected.push({
+        id,
+        path,
+        base: base === plan.head ? "T1" : "upstream",
+        truncated: diff.length > 60000,
+      });
+      if (selected.length === 100) break;
+    }
+    const report = {
+      tree: tested,
+      passed,
+      tests: checks.tests,
+      build: true,
+      i18n: true,
+      changed: true,
+      selected,
+      omitted: paths.length - selected.length,
+    };
+    NodeFS.writeFileSync(root + "/context/report.json", JSON.stringify(report));
+    const verdict = await runner(root, state, "audit", (run) =>
+      run(
+        "只读复核 /context/report.json 的测试结果、/context/<id>.diff 和 /work 最终代码。重点核查 T1 功能回退和上游修复丢失，忽略风格，不声称检查过省略项。发现明确回归或无法判断时回复 T1_BLOCKED 和简短原因。确认通过仅回复 T1_PASS。",
+      ),
+    );
+    if (verdict !== "T1_PASS")
+      throw new Error(
+        "Headless review blocked: " +
+          (clean(verdict)
+            ? verdict.replace(/[^a-zA-Z0-9./ _\u4e00-\u9fff]/g, " ").slice(0, 240)
+            : "unsafe response"),
+      );
+    return report;
+  } finally {
+    NodeFS.rmSync(root, { recursive: true, force: true });
+  }
+}

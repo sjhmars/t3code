@@ -38,8 +38,9 @@ jobs:
     if: inputs.solve && github.repository == 'sjhmars/t3code' && github.ref == 'refs/heads/main'
     environment: t1-sync-ai
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 60
     outputs:
+      remaining: ${{ steps.solve.outputs.remaining }}
       state: ${{ steps.solve.outputs.state }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -51,31 +52,48 @@ jobs:
         with:
           node-version: "26.15.1"
           package-manager-cache: false
-      - name: Restore encrypted merge progress
-        if: inputs.attempt == 0 && inputs.upstream != 'probe'
-        continue-on-error: true
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore locked Harness package cache
+        id: packages
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
-          path: ${{ runner.temp }}/t1-merge.bin
-          key: t1-merge-v1-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: t1-merge-v1-${{ github.sha }}-
+          path: ${{ runner.temp }}/h-npm
+          key: t1-headless-v1-${{ runner.os }}-${{ runner.arch }}-26.15.1-${{ hashFiles('.github/scripts/t1-sync/toolchain/package-lock.json') }}
+      - name: Install verified Headless dependencies outside the checkout
+        run: |
+          mkdir "$RUNNER_TEMP/tools"
+          cp .github/scripts/t1-sync/toolchain/package*.json "$RUNNER_TEMP/tools/"
+          cd "$RUNNER_TEMP/tools"
+          npm ci --ignore-scripts --no-audit --no-fund --prefer-offline --cache "$RUNNER_TEMP/h-npm"
+          echo "TOOL_DIR=$RUNNER_TEMP/tools" >> "$GITHUB_ENV"
+      - name: Save dependency downloads before model or validation work
+        if: steps.packages.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/h-npm
+          key: ${{ steps.packages.outputs.cache-primary-key }}
+      - name: Restore bounded source edits
+        if: inputs.state
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          name: t1-edits-${{ github.run_attempt }}-${{ inputs.state }}
+          path: ${{ runner.temp }}
       - id: solve
-        name: Resolve conflicts or repair a failed candidate
+        name: Resolve conflicts or repair the tested candidate with Headless
         env:
-          CHECKPOINT: ${{ runner.temp }}/t1-merge.bin
           MODEL: ${{ vars.T1_SYNC_MODEL }}
           BUDGET: ${{ vars.T1_SYNC_BUDGET_CNY }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           STATE: ${{ inputs.state }}
           DIAGNOSTIC: ${{ inputs.diagnostic }}
         run: node .github/scripts/t1-sync/sync.mjs ai
-      - name: Save encrypted merge progress
-        if: ${{ !cancelled() && steps.solve.outcome != 'skipped' && inputs.attempt == 0 && inputs.upstream != 'probe' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        continue-on-error: true
+      - name: Save source edits only
+        if: steps.solve.outputs.state != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          path: ${{ runner.temp }}/t1-merge.bin
-          key: t1-merge-v1-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: t1-edits-${{ github.run_attempt }}-${{ steps.solve.outputs.state }}
+          path: ${{ runner.temp }}/state.json
+          if-no-files-found: error
+          retention-days: 5
 
   verify:
     needs: ai
@@ -104,13 +122,29 @@ jobs:
           node-version-file: package.json
           cache: false
           run-install: false
+      - name: Restore bounded source edits
+        if: needs.ai.outputs.state
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          name: t1-edits-${{ github.run_attempt }}-${{ needs.ai.outputs.state }}
+          path: ${{ runner.temp }}
       - id: build
         env:
           STATE: ${{ needs.ai.outputs.state }}
         run: |
           node .github/scripts/t1-sync/sync.mjs verify
           git diff --binary "$GITHUB_SHA" HEAD > "$RUNNER_TEMP/candidate.patch"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        id: pnpm
+        with:
+          path: ~/.local/share/pnpm/store
+          key: t1-validation-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'package.json') }}
       - run: vp install --frozen-lockfile
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: steps.pnpm.outputs.cache-hit != 'true'
+        with:
+          path: ~/.local/share/pnpm/store
+          key: ${{ steps.pnpm.outputs.cache-primary-key }}
       - id: test
         name: Build desktop and verify T1 features and changed packages
         continue-on-error: true
@@ -138,7 +172,7 @@ jobs:
           path: ${{ runner.temp }}/candidate.patch
           retention-days: 5
       - id: retry
-        if: steps.test.outcome == 'failure' && inputs.retry
+        if: steps.test.outcome == 'failure' && inputs.retry && needs.ai.outputs.remaining != 'false'
         run: node .github/scripts/t1-sync/sync.mjs diagnose "$RUNNER_TEMP/check.log"
       - name: Fail without publishing an unverified candidate
         if: steps.test.outcome == 'failure' && steps.retry.outputs.diagnostic == ''

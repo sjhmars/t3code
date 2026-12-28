@@ -1,0 +1,127 @@
+import * as NodeHttp from "node:http";
+import * as NodeEvents from "node:events";
+
+// The credential never enters the worker. Only the Messages API on this fixed origin is reachable.
+export function meter({ key, token, state, limit, request = fetch }) {
+  if (
+    !key ||
+    !token ||
+    !Number.isSafeInteger(limit) ||
+    limit <= 0 ||
+    !Number.isSafeInteger(state.spent) ||
+    state.spent < 0
+  )
+    throw new Error("Invalid Headless configuration");
+  let failed,
+    active = false,
+    calls = 0;
+  async function forward(req, res) {
+    if (
+      req.method !== "POST" ||
+      !/^\/anthropic\/v1\/messages(?:\?beta=true)?$/.test(req.url) ||
+      req.headers["x-api-key"] !== token
+    )
+      throw new Error("Blocked gateway request");
+    const chunks = [];
+    let length = 0;
+    for await (const chunk of req) {
+      length += chunk.length;
+      if (length > 4000000) throw new Error("Oversized model request");
+      chunks.push(chunk);
+    }
+    const data = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (
+      data.model !== "deepseek-flash" ||
+      !Number.isSafeInteger(data.max_tokens) ||
+      data.max_tokens <= 0 ||
+      data.stream !== true
+    )
+      throw new Error("Unexpected model or stream");
+    data.max_tokens = Math.min(data.max_tokens, 16384);
+    const before = state.spent;
+    // Conservative peak rates in micro-CNY. Refuse unmetered responses and concurrent spending.
+    const reserve = (length + 2048) * 2 + data.max_tokens * 8;
+    if (before + reserve > limit) throw new Error("T1 sync AI budget exhausted");
+    state.spent += reserve;
+    const response = await request("https://api.deepseek.com/anthropic/v1/messages", {
+      method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(240000),
+      headers: {
+        "x-api-key": key,
+        "anthropic-version": "2023-06-01",
+        "content-type": "application/json",
+        accept: "text/event-stream",
+      },
+      body: JSON.stringify(data),
+    });
+    if (!response.ok) throw new Error("DeepSeek HTTP " + response.status);
+    if (!response.headers.get("content-type")?.includes("text/event-stream"))
+      throw new Error("Unexpected DeepSeek response");
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    let input = 0,
+      output = 0,
+      stop = false,
+      partial = "";
+    function parse(line) {
+      if (!line.startsWith("data:")) return;
+      const json = line.slice(5).trim();
+      if (!json || json === "[DONE]") return;
+      const event = JSON.parse(json);
+      if (event.type === "message_stop") stop = true;
+      const usage = event.message?.usage ?? event.usage;
+      if (!usage) return;
+      const total =
+        (usage.input_tokens ?? 0) +
+        (usage.cache_read_input_tokens ?? 0) +
+        (usage.cache_creation_input_tokens ?? 0);
+      input = Math.max(input, total);
+      output = Math.max(output, usage.output_tokens ?? 0);
+    }
+    for await (const chunk of response.body) {
+      const text = Buffer.from(chunk).toString("latin1");
+      partial += text;
+      const lines = partial.split("\n");
+      partial = lines.pop();
+      for (const line of lines) parse(line);
+      res.write(chunk);
+    }
+    parse(partial);
+    if (!stop || ![input, output].every((n) => Number.isSafeInteger(n) && n > 0))
+      throw new Error("Missing DeepSeek stream usage");
+    state.spent = before + input * 2 + output * 8;
+    calls++;
+    if (state.spent > limit) throw new Error("T1 sync AI budget exceeded");
+  }
+  const server = NodeHttp.createServer(async (req, res) => {
+    if (failed || active) {
+      res.writeHead(403).end();
+      return;
+    }
+    active = true;
+    try {
+      await forward(req, res);
+    } catch (e) {
+      failed = e instanceof SyntaxError ? new Error("Invalid gateway data") : e;
+      if (!res.headersSent) res.writeHead(403);
+    } finally {
+      active = false;
+      res.end();
+    }
+  });
+  return {
+    server,
+    async listen(socket) {
+      server.listen(socket);
+      await NodeEvents.once(server, "listening");
+    },
+    check() {
+      if (failed) throw failed;
+      if (active || !calls) throw new Error("No metered DeepSeek completion");
+    },
+    close() {
+      server.close();
+      server.closeAllConnections();
+    },
+  };
+}
