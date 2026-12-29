@@ -501,124 +501,186 @@ NodeTest.test("requires a completed terminal event from the correct session", ()
   NodeAssert.equal(unpack(pack("test")), "test");
 });
 
-NodeTest.test("gateway enforces model, cost, usage and credential boundaries", async () => {
-  const clock = (time) => Date.parse("2026-12-29T" + time + ":00+08:00");
+const clock = (time) => Date.parse("2026-12-29T" + time + ":00+08:00");
+const budget = budgetLimit("");
+// 100 uncached, 12 cached, 10 output at peak = CNY 0.00028048.
+const peak = 28_048;
+const startUsage = { input_tokens: 100, cache_read_input_tokens: 12 };
+const sse = (event) => "data: " + JSON.stringify(event) + "\n\n";
+const startMessage = sse({ type: "message_start", message: { usage: startUsage } });
+const eventHeaders = { "content-type": "text/event-stream" };
+const completion = () =>
+  new Response(
+    startMessage +
+      sse({ type: "message_delta", usage: { ...startUsage, output_tokens: 10 } }) +
+      sse({ type: "message_stop" }),
+    { headers: eventHeaders },
+  );
+
+async function localGateway(t, request, state = fresh()) {
+  const gateway = meter({
+    key: "server-secret",
+    now: () => clock("11:59"),
+    token: "temporary",
+    state,
+    limit: budget,
+    request,
+  });
+  await gateway.listen({ host: "127.0.0.1", port: 0 });
+  t.after(() => gateway.close());
+  // Match the socket bridge's HTTP client. Fetch blocks some ephemeral test ports.
+  const send = (model = "deepseek-flash", key = "temporary", messages = []) =>
+    new Promise((resolve, reject) => {
+      const req = NodeHttp.request(
+        {
+          host: "127.0.0.1",
+          port: gateway.server.address().port,
+          path: "/anthropic/v1/messages",
+          method: "POST",
+          headers: { "x-api-key": key, authorization: "private" },
+        },
+        (res) => {
+          res.once("error", reject);
+          res.once("end", () => resolve(res));
+          res.resume();
+        },
+      );
+      req.once("error", reject);
+      req.end(JSON.stringify({ model, stream: true, max_tokens: 32768, messages }));
+    });
+  return { send, state, check: gateway.check };
+}
+
+NodeTest.test("gateway defaults to CNY 10 and uses the request's billing window", () => {
   for (const time of ["09:00", "11:59", "14:00", "17:59"])
     NodeAssert.equal(inputRate(clock(time)), 2);
   for (const time of ["03:17", "08:59", "12:00", "13:59", "18:00"])
     NodeAssert.equal(inputRate(clock(time)), 1);
   NodeAssert.equal(inputRate(Date.parse("2026-12-27T10:00:00+08:00")), 1);
-  const budget = budgetLimit("");
   NodeAssert.equal(formatCny(budget), "10.0000");
   NodeAssert.equal(budgetLimit(undefined), budget);
   for (const bad of ["0", "-1", "invalid"]) NodeAssert.throws(() => budgetLimit(bad));
-  // 100 uncached, 12 cached, 10 output at peak = CNY 0.00028048.
-  const peak = 28_048;
-  for (const { mode, expectedCalls, start = 0, limit = budget, cost = 0 } of [
-    { mode: "ok", expectedCalls: 1, cost: peak },
-    {
-      mode: "large",
-      expectedCalls: 1,
-      start: budgetLimit("2.0451"),
-      limit: budgetLimit("4.25"),
-      cost: peak,
-    },
-    { mode: "exact", expectedCalls: 1, start: budget - peak, cost: peak },
-    { mode: "over", expectedCalls: 1, start: budget - 1, cost: peak },
-    { mode: "no-budget", expectedCalls: 0, start: budget },
-    { mode: "no-usage", expectedCalls: 1 },
-    { mode: "wrong-model", expectedCalls: 0 },
-    { mode: "wrong-key", expectedCalls: 0 },
-    { mode: "http-failure", expectedCalls: 1 },
-    { mode: "retry", expectedCalls: 2, cost: peak / 2 },
-    { mode: "bad-usage", expectedCalls: 1 },
-    { mode: "overloaded", expectedCalls: 3 },
-  ]) {
-    const state = { ...fresh(), spent: start };
+});
+
+NodeTest.test(
+  "gateway passes DSH requests unchanged without a call cap or a cost reserve",
+  async (t) => {
     let calls = 0;
-    const gateway = meter({
-      key: "server-secret",
-      now: () => clock(mode === "retry" && calls === 1 ? "12:00" : "11:59"),
-      delay: async () => {},
-      token: "temporary",
-      state,
-      limit,
-      request: async (url, opts) => {
-        calls++;
-        NodeAssert.equal(state.spent, start);
-        NodeAssert.equal(url, "https://api.deepseek.com/anthropic/v1/messages");
-        NodeAssert.equal(opts.headers["x-api-key"], "server-secret");
-        NodeAssert.equal(opts.headers.authorization, undefined);
-        if (mode === "http-failure") return new Response("no", { status: 401 });
-        if (mode === "overloaded" || (mode === "retry" && calls === 1))
-          return new Response("busy", { status: 503 });
-        const events = [
-          {
-            type: "message_start",
-            message: {
-              usage: { input_tokens: 100, cache_read_input_tokens: mode === "bad-usage" ? -1 : 12 },
-            },
-          },
-          {
-            type: "message_delta",
-            usage: { input_tokens: 100, cache_read_input_tokens: 12, output_tokens: 10 },
-          },
-          { type: "message_stop" },
-        ];
-        return new Response(
-          mode === "no-usage"
-            ? ""
-            : events.map((e) => "data: " + JSON.stringify(e) + "\n\n").join(""),
-          { headers: { "content-type": "text/event-stream" } },
-        );
-      },
+    const { send, state, check } = await localGateway(t, async (url, opts) => {
+      calls++;
+      NodeAssert.equal(url, "https://api.deepseek.com/anthropic/v1/messages");
+      NodeAssert.equal(opts.headers["x-api-key"], "server-secret");
+      NodeAssert.equal(opts.headers.authorization, undefined);
+      NodeAssert.equal(JSON.parse(opts.body).max_tokens, 32768);
+      return completion();
     });
-    await gateway.listen({ host: "127.0.0.1", port: 0 });
-    try {
-      // Match the socket bridge's HTTP client. Fetch blocks some ephemeral test ports.
-      const send = () =>
-        new Promise((resolve, reject) => {
-          const req = NodeHttp.request(
-            {
-              host: "127.0.0.1",
-              port: gateway.server.address().port,
-              path: "/anthropic/v1/messages",
-              method: "POST",
-              headers: {
-                "x-api-key": mode === "wrong-key" ? "invalid" : "temporary",
-                authorization: "private",
-              },
-            },
-            (res) => {
-              res.once("error", reject);
-              res.once("end", () => resolve(res.statusCode));
-              res.resume();
-            },
-          );
-          req.once("error", reject);
-          req.end(
-            JSON.stringify({
-              model: mode === "wrong-model" ? "other" : "deepseek-flash",
-              stream: true,
-              max_tokens: 16384,
-              messages: mode === "large" ? [{ role: "user", content: "x".repeat(1_317_000) }] : [],
-            }),
-          );
+    for (let i = 0; i < 125; i++) NodeAssert.equal((await send()).statusCode, 200);
+    NodeAssert.equal(calls, 125);
+    NodeAssert.equal(state.spent, 125 * peak);
+    check();
+  },
+);
+
+NodeTest.test(
+  "gateway stops on the crossing response even in the final audit, not at equality",
+  async (t) => {
+    const state = { ...fresh(), spent: budget - peak };
+    const edit = await localGateway(t, completion, state);
+    await edit.send("deepseek-flash", "temporary", [
+      { role: "user", content: "x".repeat(1_317_000) },
+    ]);
+    edit.check();
+    NodeAssert.equal(state.spent, budget);
+    let calls = 0;
+    const audit = await localGateway(
+      t,
+      () => {
+        calls++;
+        return completion();
+      },
+      JSON.parse(JSON.stringify(state)),
+    );
+    await audit.send();
+    NodeAssert.throws(audit.check, /budget exceeded/);
+    NodeAssert.equal(audit.state.spent, budget + peak);
+    NodeAssert.equal((await audit.send()).statusCode, 403);
+    NodeAssert.equal(calls, 1);
+    const next = await localGateway(t, completion, audit.state);
+    NodeAssert.equal((await next.send()).statusCode, 403);
+    NodeAssert.throws(next.check, /budget exceeded/);
+  },
+);
+
+NodeTest.test("gateway leaves HTTP errors and retry timing to DSH", async (t) => {
+  const statuses = [429, 503, 401];
+  let calls = 0;
+  const { send, state, check } = await localGateway(t, async () => {
+    const status = statuses[calls++];
+    if (!status) return completion();
+    return new Response("busy", { status, headers: { "retry-after": "17" } });
+  });
+  for (const status of statuses) {
+    const res = await send();
+    NodeAssert.equal(res.statusCode, status);
+    NodeAssert.equal(res.headers["retry-after"], "17");
+    NodeAssert.equal(state.spent, 0);
+  }
+  NodeAssert.equal((await send()).statusCode, 200);
+  NodeAssert.equal(calls, 4);
+  NodeAssert.equal(state.spent, peak);
+  check();
+});
+
+NodeTest.test(
+  "gateway keeps partial usage and accepts DSH retries after broken streams",
+  async (t) => {
+    let calls = 0;
+    const { send, state, check } = await localGateway(t, async () => {
+      calls++;
+      if (calls === 1) throw new TypeError("fetch failed");
+      if (calls === 2) return new Response(startMessage, { headers: eventHeaders });
+      if (calls === 3) {
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(startMessage));
+          },
+          pull(controller) {
+            controller.error(new TypeError("terminated"));
+          },
         });
-      const status = await send();
-      if (cost) {
-        NodeAssert.equal(status, 200);
-        gateway.check();
-        NodeAssert.equal(gateway.tokens, 122);
-        if (mode === "exact" || mode === "over") {
-          NodeAssert.equal(await send(), 403);
-          NodeAssert.throws(() => gateway.check(), /budget exhausted/);
-        }
-      } else NodeAssert.throws(() => gateway.check());
-      NodeAssert.equal(calls, expectedCalls, mode);
-      NodeAssert.equal(state.spent, start + cost, mode);
-    } finally {
-      gateway.close();
+        return new Response(stream, { headers: eventHeaders });
+      }
+      return completion();
+    });
+    for (let i = 1; i <= 3; i++) {
+      await NodeAssert.rejects(send(), { code: "ECONNRESET" });
+      NodeAssert.equal(calls, i);
+      NodeAssert.equal(state.spent, (i - 1) * 20_048);
     }
+    NodeAssert.equal((await send()).statusCode, 200);
+    NodeAssert.equal(state.spent, 2 * 20_048 + peak);
+    check();
+  },
+);
+
+NodeTest.test("gateway rejects untrusted requests and unusable usage", async (t) => {
+  for (const [model, key] of [
+    ["other", "temporary"],
+    ["deepseek-flash", "invalid"],
+  ]) {
+    const { send, check } = await localGateway(t, completion);
+    NodeAssert.equal((await send(model, key)).statusCode, 403);
+    NodeAssert.throws(check, /Blocked gateway request|Unexpected model/);
+  }
+  for (const body of [
+    sse({ type: "message_stop" }),
+    sse({ type: "message_delta", usage: { output_tokens: -1 } }),
+  ]) {
+    const { send, check } = await localGateway(
+      t,
+      () => new Response(body, { headers: eventHeaders }),
+    );
+    await send();
+    NodeAssert.throws(check, /DeepSeek stream usage/);
   }
 });

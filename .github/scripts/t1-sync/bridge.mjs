@@ -12,6 +12,8 @@ const server = NodeHttp.createServer((incoming, outgoing) => {
     },
     (res) => {
       outgoing.writeHead(res.statusCode, res.headers);
+      // Propagate a broken stream so DSH can apply its native transport retry policy.
+      res.on("error", () => outgoing.destroy());
       res.pipe(outgoing);
     },
   );
@@ -19,6 +21,7 @@ const server = NodeHttp.createServer((incoming, outgoing) => {
     console.error("Gateway socket error", error.code);
     outgoing.destroy();
   });
+  outgoing.on("close", () => upstream.destroy());
   incoming.pipe(upstream);
 });
 server.listen(0, "127.0.0.1", () => {

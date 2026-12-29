@@ -4,7 +4,7 @@ import * as NodePath from "node:path";
 import { digest, checks, clean, pack, unpack } from "./resolve-conflicts.mjs";
 import { repair, audit } from "./candidate.mjs";
 import { probe } from "./headless.mjs";
-import { budgetLimit, formatCny } from "./meter.mjs";
+import { formatCny } from "./meter.mjs";
 import { verificationTests } from "./test-policy.mjs";
 
 const env = process.env;
@@ -373,7 +373,7 @@ export async function runWorkflow(command) {
       if (!next.tree || next.pending.size) throw new Error("Unresolved candidate");
       NodeFS.writeFileSync(stateFile, JSON.stringify(state));
       output("state", digest(state));
-      output("remaining", String(state.repairs < 5 && state.spent < budgetLimit(env.BUDGET)));
+      output("remaining", String(state.repairs < 5));
     } finally {
       summary("合并和修复按 API 用量累计估算费用 " + formatCny(state.spent) + " 元。");
     }

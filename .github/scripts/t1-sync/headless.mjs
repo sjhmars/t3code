@@ -36,18 +36,13 @@ async function invoke(args, prompt, session, synthetic) {
     child.once("error", reject);
     child.once("close", resolve);
   });
-  // Keep only numeric usage and the terminal event. Never log raw CLI output.
+  // Only the API stream is metered. Never log raw CLI output.
   let last,
-    stepTokens = 0,
     invalid = false;
   const lines = NodeReadline.createInterface({ input: child.stdout });
   lines.on("line", (line) => {
     try {
       last = JSON.parse(line);
-      if (last?.type === "status" && last.phase === "step_end" && stepTokens !== undefined) {
-        const count = last.usage?.totalTokens;
-        stepTokens = Number.isSafeInteger(count) && count >= 0 ? stepTokens + count : undefined;
-      }
     } catch {
       invalid = true;
     }
@@ -90,7 +85,7 @@ async function invoke(args, prompt, session, synthetic) {
     console.warn("Synthetic probe diagnostics " + detail);
   }
   if (invalid) throw new Error("Headless protocol or stdin failure");
-  return { result: completed(code, last, session), stepTokens };
+  return completed(code, last, session);
 }
 
 export async function withAgent(root, state, kind, callback) {
@@ -121,13 +116,10 @@ export async function withAgent(root, state, kind, callback) {
   await gateway.listen(socket);
   try {
     const run = async (prompt) => {
-      const name = "t1-agent-" + NodeCrypto.randomUUID();
       const args = [
         "run",
         "--rm",
         "-i",
-        "--name",
-        name,
         "--network=none",
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges",
@@ -178,13 +170,8 @@ export async function withAgent(root, state, kind, callback) {
         ...(session ? ["--session-id", session] : []),
         "-",
       ];
-      const deadline = setTimeout(
-        () => NodeChildProcess.spawnSync("docker", ["rm", "-f", name], { timeout: 15000 }),
-        12 * 60000,
-      );
       try {
-        const priorTokens = gateway.tokens;
-        const { result, stepTokens } = await invoke(
+        const result = await invoke(
           args,
           kind === "probe"
             ? prompt
@@ -194,18 +181,11 @@ export async function withAgent(root, state, kind, callback) {
           session,
           kind === "probe",
         );
-        gateway.check();
-        const apiTokens = gateway.tokens - priorTokens;
-        console.log(`Token usage: API ${apiTokens}, Headless ${stepTokens ?? "incomplete"}`);
-        if (stepTokens !== undefined && stepTokens !== apiTokens)
-          console.warn("Token totals differ. Only API usage counts toward the budget.");
         session = result.sessionId;
         return result.text.trim();
-      } catch (error) {
-        gateway.check();
-        throw error;
       } finally {
-        clearTimeout(deadline);
+        // An over-budget final response must also stop a one-call audit.
+        gateway.check();
       }
     };
     return await callback(run);

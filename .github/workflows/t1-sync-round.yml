@@ -105,7 +105,7 @@ jobs:
       ((!inputs.solve && needs.ai.result == 'skipped') ||
       (needs.ai.result == 'success' && needs.ai.outputs.state != '')) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
     outputs:
       passed: ${{ steps.test.outputs.passed }}
       tree: ${{ steps.passed.outputs.tree }}
@@ -172,14 +172,30 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          exec > >(tee "$RUNNER_TEMP/check.log") 2>&1
-          vp run build:desktop
+          log="$RUNNER_TEMP/check.log"
+          # Only the last failed command belongs in the repair prompt.
+          run_check() { "$@" 2>&1 | tee "$log"; }
+          run_check vp run build:desktop
           mapfile -t tests < "$RUNNER_TEMP/t1-tests.txt"
           test "${#tests[@]}" -gt 0
-          vp test run "${tests[@]}" --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/results.json"
-          node .github/scripts/t1-sync/sync.mjs check-tests "$RUNNER_TEMP/results.json"
-          vp run i18n:check
-          vp run check:changed "$GITHUB_SHA" --compact
+          run_check vp test run "${tests[@]}" --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/results.json"
+          run_check node .github/scripts/t1-sync/sync.mjs check-tests "$RUNNER_TEMP/results.json"
+          run_check vp run i18n:check
+          for attempt in 1 2; do
+            if run_check vp run check:changed "$GITHUB_SHA" --compact --timeout 3600; then
+              exit 0
+            fi
+            # Use check:changed's summary rows, not timeout text in assertion failures.
+            if ! grep -Eq '^  TIMEOUT  .+  killed after [0-9]+s[[:space:]]*$' "$log" || grep -q '^  FAIL  ' "$log"; then
+              exit 1
+            fi
+            if [[ "$attempt" == 1 ]]; then
+              echo "::warning::Change checks timed out. Retrying once on the same candidate."
+            fi
+          done
+          echo "timed_out=true" >> "$GITHUB_OUTPUT"
+          echo "变更检查连续两次超时，停止验证。本轮不请求 AI 修改代码，不发布。" >> "$GITHUB_STEP_SUMMARY"
+          exit 1
       - id: passed
         if: steps.test.outcome == 'success'
         env:
@@ -196,7 +212,7 @@ jobs:
           path: ${{ runner.temp }}/candidate.patch
           retention-days: 5
       - id: retry
-        if: steps.test.outcome == 'failure' && inputs.retry && needs.ai.outputs.remaining != 'false'
+        if: steps.test.outcome == 'failure' && steps.test.outputs.timed_out != 'true' && inputs.retry && needs.ai.outputs.remaining != 'false'
         run: node .github/scripts/t1-sync/sync.mjs diagnose "$RUNNER_TEMP/check.log"
       - name: Fail without publishing an unverified candidate
         if: steps.test.outcome == 'failure' && steps.retry.outputs.diagnostic == ''

@@ -1,5 +1,4 @@
 import * as NodeHttp from "node:http";
-import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeEvents from "node:events";
 
 // One off-peak cache hit costs 0.00000002 CNY. Keep it exact across requests and jobs.
@@ -24,16 +23,10 @@ export function inputRate(instant) {
     : 1;
 }
 
+class MeterError extends Error {}
+
 // The credential never enters the worker. Only the Messages API on this fixed origin is reachable.
-export function meter({
-  key,
-  token,
-  state,
-  limit,
-  request = fetch,
-  delay = NodeTimersPromises.setTimeout,
-  now = Date.now,
-}) {
+export function meter({ key, token, state, limit, request = fetch, now = Date.now }) {
   if (
     !key ||
     !token ||
@@ -45,79 +38,76 @@ export function meter({
     throw new Error("Invalid Headless configuration");
   let failed,
     active = false,
-    tokens = 0,
     calls = 0;
+  function checkBudget() {
+    if (state.spent > limit)
+      throw new MeterError(
+        `T1 sync AI budget exceeded. Estimated ${state.spent / unitsPerCny} CNY, limit ${limit / unitsPerCny} CNY.`,
+      );
+  }
   async function forward(req, res) {
+    checkBudget();
     if (
       req.method !== "POST" ||
       !/^\/anthropic\/v1\/messages(?:\?beta=true)?$/.test(req.url) ||
       req.headers["x-api-key"] !== token
     )
-      throw new Error("Blocked gateway request");
+      throw new MeterError("Blocked gateway request");
     const chunks = [];
     let length = 0;
     for await (const chunk of req) {
       length += chunk.length;
-      if (length > 4000000) throw new Error("Oversized model request");
+      if (length > 4000000) throw new MeterError("Oversized model request");
       chunks.push(chunk);
     }
-    const data = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    const body = Buffer.concat(chunks);
+    const data = JSON.parse(body.toString("utf8"));
     if (
       data.model !== "deepseek-flash" ||
       !Number.isSafeInteger(data.max_tokens) ||
       data.max_tokens <= 0 ||
       data.stream !== true
     )
-      throw new Error("Unexpected model or stream");
-    data.max_tokens = Math.min(data.max_tokens, 16384);
-    // Requests are serialized. A completed response can cross the limit and still be used.
-    if (state.spent >= limit)
-      throw new Error(
-        `T1 sync AI budget exhausted. Estimated spent ${formatCny(state.spent)} limit ${formatCny(limit)} CNY. Next request blocked.`,
-      );
-    const send = () =>
-      request("https://api.deepseek.com/anthropic/v1/messages", {
-        method: "POST",
-        redirect: "error",
-        signal: AbortSignal.timeout(240000),
-        headers: {
-          "x-api-key": key,
-          "anthropic-version": "2023-06-01",
-          "content-type": "application/json",
-          accept: "text/event-stream",
-        },
-        body: JSON.stringify(data),
-      });
-    let rate = inputRate(now());
-    let response = await send();
-    // Retry only explicit transient rejections, never an ambiguous partial stream or auth failure.
-    for (
-      let attempt = 0;
-      attempt < 2 && [429, 502, 503, 504].includes(response.status);
-      attempt++
-    ) {
-      const pause = Number(response.headers.get("retry-after") || 2 ** (attempt + 1));
-      if (!Number.isFinite(pause) || pause > 30 || pause < 0) break;
-      await response.body?.cancel();
-      await delay(pause * 1000);
-      rate = inputRate(now());
-      response = await send();
+      throw new MeterError("Unexpected model or stream");
+
+    // One upstream attempt per DSH request. DSH owns deadlines, cancellation and retries.
+    const controller = new AbortController();
+    res.once("close", () => controller.abort());
+    const rate = inputRate(now());
+    const response = await request("https://api.deepseek.com/anthropic/v1/messages", {
+      method: "POST",
+      redirect: "error",
+      signal: controller.signal,
+      headers: {
+        "x-api-key": key,
+        "anthropic-version": "2023-06-01",
+        "content-type": "application/json",
+        accept: "text/event-stream",
+      },
+      body,
+    });
+    if (!response.ok) {
+      console.warn("DeepSeek HTTP " + response.status);
+      const retryAfter = response.headers.get("retry-after");
+      if (retryAfter) res.setHeader("retry-after", retryAfter);
+      res.writeHead(response.status).end();
+      return;
     }
-    if (!response.ok) throw new Error("DeepSeek HTTP " + response.status);
     if (!response.headers.get("content-type")?.includes("text/event-stream"))
-      throw new Error("Unexpected DeepSeek response");
-    res.writeHead(200, { "Content-Type": "text/event-stream" });
+      throw new MeterError("Unexpected DeepSeek response");
+    res.setHeader("content-type", "text/event-stream");
+    const previous = state.spent;
     let input = 0,
       cached = 0,
       output = 0,
-      stop = false,
+      terminal,
       partial = "";
     function parse(line) {
       if (!line.startsWith("data:")) return;
       const json = line.slice(5).trim();
       if (!json || json === "[DONE]") return;
       const event = JSON.parse(json);
-      if (event.type === "message_stop") stop = true;
+      if (event.type === "message_stop" || event.type === "error") terminal = event.type;
       const usage = event.message?.usage ?? event.usage;
       if (!usage) return;
       const counts = [
@@ -127,54 +117,61 @@ export function meter({
         usage.output_tokens,
       ].map((n) => (n === undefined ? 0 : n));
       if (counts.some((n) => !Number.isSafeInteger(n) || n < 0))
-        throw new Error("Invalid DeepSeek stream usage");
-      // Messages usage counters are cumulative. Cache reads are billed separately.
+        throw new MeterError("Invalid DeepSeek stream usage");
+      // Reports are cumulative within a request. Keep reported costs even if the stream breaks.
       input = Math.max(input, counts[0] + counts[1]);
       cached = Math.max(cached, counts[2]);
       output = Math.max(output, counts[3]);
+      const total = previous + ((input + output * 4) * 100 + cached * 2) * rate;
+      if (!Number.isSafeInteger(total)) throw new MeterError("Invalid DeepSeek usage total");
+      state.spent = total;
     }
     for await (const chunk of response.body) {
-      const text = Buffer.from(chunk).toString("latin1");
-      partial += text;
+      partial += Buffer.from(chunk).toString("latin1");
       const lines = partial.split("\n");
       partial = lines.pop();
       for (const line of lines) parse(line);
+      checkBudget();
       res.write(chunk);
+      if (terminal) break;
     }
-    parse(partial);
-    if (!stop || ![input + cached, output].every((n) => Number.isSafeInteger(n) && n > 0))
-      throw new Error("Missing DeepSeek stream usage");
-    const total = state.spent + ((input + output * 4) * 100 + cached * 2) * rate;
-    if (!Number.isSafeInteger(total)) throw new Error("Invalid DeepSeek usage total");
-    state.spent = total;
-    tokens += input + cached + output;
-    if (calls % 10 === 0 || total >= limit)
-      console.log(
-        `Headless model calls ${calls + 1}, cumulative estimated CNY ${formatCny(total)} / ${formatCny(limit)}`,
-      );
-    calls++;
+    if (!terminal) parse(partial);
+    checkBudget();
+    if (!terminal) throw new Error("Interrupted stream");
+    if (terminal === "message_stop") {
+      if (!input && !cached) throw new MeterError("Missing DeepSeek stream usage");
+      calls++;
+      if (calls % 10 === 1)
+        console.log(
+          `Headless model calls ${calls}, cumulative estimated CNY ${formatCny(state.spent)} / ${formatCny(limit)}`,
+        );
+    }
+    res.end();
   }
   const server = NodeHttp.createServer(async (req, res) => {
     if (failed || active) {
-      res.writeHead(403).end();
+      res.writeHead(failed ? 403 : 429).end();
       return;
     }
     active = true;
     try {
       await forward(req, res);
     } catch (e) {
-      failed = e instanceof SyntaxError ? new Error("Invalid gateway data") : e;
-      if (!res.headersSent) res.writeHead(403);
+      if (e instanceof MeterError || e instanceof SyntaxError) {
+        failed = e instanceof MeterError ? e : new MeterError("Invalid gateway data");
+        if (!res.headersSent) res.writeHead(403);
+        res.end();
+      } else {
+        // A transport error belongs to this attempt only. Never turn it into a permanent 403.
+        console.warn("DeepSeek transport interrupted");
+        res.destroy();
+      }
     } finally {
       active = false;
-      res.end();
     }
   });
   return {
     server,
-    get tokens() {
-      return tokens;
-    },
     async listen(socket) {
       server.listen(socket);
       await NodeEvents.once(server, "listening");
