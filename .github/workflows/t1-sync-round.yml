@@ -21,6 +21,8 @@ on:
         value: ${{ jobs.verify.outputs.passed }}
       tree:
         value: ${{ jobs.verify.outputs.tree }}
+      catalogs:
+        value: ${{ jobs.verify.outputs.catalogs }}
 
 permissions:
   contents: read
@@ -107,6 +109,7 @@ jobs:
     outputs:
       passed: ${{ steps.test.outputs.passed }}
       tree: ${{ steps.passed.outputs.tree }}
+      catalogs: ${{ steps.passed.outputs.catalogs }}
       diagnostic: ${{ steps.retry.outputs.diagnostic }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -153,6 +156,16 @@ jobs:
           key: ${{ steps.pnpm.outputs.cache-primary-key }}
       - name: Prepare Chromium for provider wizard tests
         run: node apps/web/node_modules/playwright/cli.js install chromium --only-shell
+      - id: catalogs
+        name: Recover reused translation keys from the pinned upstream
+        env:
+          INITIAL_TREE: ${{ steps.build.outputs.tree }}
+        run: |
+          for app in web mobile desktop; do
+            (cd "apps/$app" && node node_modules/gt/bin/main.js --skip-version-check generate)
+          done
+          node .github/scripts/t1-sync/sync.mjs catalogs
+          git diff --binary "$GITHUB_SHA" HEAD > "$RUNNER_TEMP/candidate.patch"
       - id: test
         name: Build desktop and verify T1 features and changed packages
         continue-on-error: true
@@ -170,8 +183,11 @@ jobs:
       - id: passed
         if: steps.test.outcome == 'success'
         env:
-          TREE: ${{ steps.build.outputs.tree }}
-        run: echo "tree=$TREE" >> "$GITHUB_OUTPUT"
+          TREE: ${{ steps.catalogs.outputs.tree }}
+          CATALOGS: ${{ steps.catalogs.outputs.catalogs }}
+        run: |
+          echo "tree=$TREE" >> "$GITHUB_OUTPUT"
+          echo "catalogs=$CATALOGS" >> "$GITHUB_OUTPUT"
       - name: Keep candidate for manual investigation
         if: ${{ !cancelled() && steps.build.outcome == 'success' && (failure() || steps.test.outcome == 'failure') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -2,7 +2,14 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import { catalog, mergeCatalog, clean, checks, editable } from "./resolve-conflicts.mjs";
+import {
+  catalog,
+  mergeCatalog,
+  restoreEntries,
+  clean,
+  checks,
+  editable,
+} from "./resolve-conflicts.mjs";
 import { relatedTests, testPath, testContext, testProblem } from "./test-policy.mjs";
 
 export const marker = ".github/t3-upstream-revision";
@@ -84,6 +91,57 @@ function validPath(path) {
 }
 const same = (a, b) => a?.mode === b?.mode && a?.id === b?.id;
 const regular = (file) => file?.mode === "100644";
+
+export function missingKeys(db, tree, read) {
+  const keys = [];
+  for (const app of ["web", "desktop", "mobile"]) {
+    const path = "apps/" + app + "/src/i18n/translations/en.json";
+    const before = JSON.parse(db.git(["show", tree + ":" + path]));
+    for (const id of Object.keys(JSON.parse(read(path)))) {
+      if (!Object.hasOwn(before, id)) keys.push(app + "-" + id);
+    }
+  }
+  return keys.sort().join("_");
+}
+
+// Rebuild from Git in every job, including audit and publish. Never accept a generated patch.
+export function restoreCatalogs(db, plan, keys) {
+  if (!keys) return;
+  const groups = new Map();
+  if (keys.length > 3200) throw new Error("Too many missing translation keys");
+  for (const token of keys.split("_")) {
+    const match = /^(web|desktop|mobile)-([a-f0-9]{16})$/.exec(token);
+    if (!match) throw new Error("Invalid translation key");
+    const [, app, id] = match;
+    if (!groups.has(app)) groups.set(app, new Set());
+    groups.get(app).add(id);
+  }
+  const files = db.tree(plan.tree);
+  const source = db.tree(plan.upstream);
+  const lines = [];
+  for (const [app, ids] of groups) {
+    const prefix = "apps/" + app + "/src/i18n/translations/";
+    const base = JSON.parse(db.git(["show", plan.base + ":" + prefix + "en.json"]));
+    if (!files.has(prefix + "en.json") || [...ids].some((id) => !Object.hasOwn(base, id)))
+      throw new Error("Only previously removed translations can be restored");
+    for (const [path, file] of files) {
+      if (!path.startsWith(prefix) || !catalog.test(path)) continue;
+      const from = source.get(path);
+      if (!regular(file) || !regular(from)) throw new Error("Missing or unsafe catalog " + path);
+      const text = restoreEntries(db.blob(file.id), db.blob(from.id), ids);
+      lines.push("100644 " + db.hash(text) + "\t" + path + "\0");
+    }
+  }
+  const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t1-catalogs-"));
+  try {
+    const env = { GIT_INDEX_FILE: NodePath.join(dir, "index") };
+    db.git(["read-tree", plan.tree], { env });
+    db.git(["update-index", "-z", "--index-info"], { env, input: lines.join("") });
+    plan.tree = db.git(["write-tree"], { env });
+  } finally {
+    NodeFS.rmSync(dir, { recursive: true, force: true });
+  }
+}
 function mergeFile(db, dir, path, files, pending, test) {
   for (const f of files) if (f.size > 4 * 1024 * 1024) return null;
   let texts;

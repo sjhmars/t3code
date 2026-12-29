@@ -1,10 +1,11 @@
 import * as NodeAssert from "node:assert/strict";
+import * as NodeChildProcess from "node:child_process";
 import * as NodeHttp from "node:http";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeTest from "node:test";
-import { assemble, marker, repo } from "./merge.mjs";
+import { assemble, marker, repo, restoreCatalogs } from "./merge.mjs";
 import { mergeCatalog, editable, pack, unpack } from "./resolve-conflicts.mjs";
 import { canPushMain, checkTests, makeCommit, modeFor, replayTarget, publishGit } from "./sync.mjs";
 import { testContext, testProblem, testPath, verificationTests } from "./test-policy.mjs";
@@ -224,6 +225,85 @@ NodeTest.test("translation changes preserve local removals and new upstream keys
   );
   NodeAssert.deepEqual(JSON.parse(result), { [id]: "Local", [added]: "New" });
 });
+NodeTest.test(
+  "reused GT keys are restored from upstream and replay to the exact tested tree",
+  (t) => {
+    const web = "apps/web/src/i18n/translations/";
+    const en = web + "en.json",
+      de = web + "de.json";
+    const keep = "1111111111111111",
+      reused = "688280f8a1e75025",
+      deleted = "2222222222222222";
+    const json = (data) => JSON.stringify(data, null, 2) + "\n";
+    const old = json({ [keep]: "Here", [reused]: "Turn off", [deleted]: "Retired" });
+    const mine = json({ [keep]: "T1" });
+    const f = fixture(
+      t,
+      {
+        [en]: old,
+        [de]: old,
+        [en.replace("/web/", "/mobile/")]: old,
+        [en.replace("/web/", "/desktop/")]: old,
+      },
+      { [en]: mine, [de]: mine },
+      { [de]: json({ [keep]: "Here", [reused]: "Ausschalten", [deleted]: "Alt" }) },
+    );
+    const plan = f.build();
+    const original = plan.tree;
+    f.git(["config", "core.autocrlf", "false"]);
+    // The fixture normally creates only Git objects. Materialize main like actions/checkout.
+    f.git(["read-tree", f.h]);
+    f.git(["checkout-index", "--all"]);
+    f.git(["checkout", "-q", "--detach", makeCommit(f.db, plan)]);
+    NodeFS.writeFileSync(
+      NodePath.join(f.dir, en),
+      json({ [keep]: "Ignored", [reused]: "Ignored" }),
+    );
+    NodeFS.writeFileSync(NodePath.join(f.dir, de), "Untrusted generated text");
+    const output = NodePath.join(f.dir, "output");
+    NodeChildProcess.execFileSync(
+      process.execPath,
+      [NodePath.join(import.meta.dirname, "sync.mjs"), "catalogs"],
+      {
+        cwd: f.dir,
+        env: {
+          ...process.env,
+          GITHUB_REPOSITORY: "sjhmars/t3code",
+          GITHUB_ACTIONS: "true",
+          GITHUB_JOB: "verify",
+          GITHUB_SHA: f.h,
+          GITHUB_REF: "refs/heads/main",
+          UPSTREAM: f.u,
+          INITIAL_TREE: original,
+          GITHUB_OUTPUT: output,
+          GITHUB_STEP_SUMMARY: NodePath.join(f.dir, "summary"),
+        },
+      },
+    );
+    const keys = "web-" + reused;
+    restoreCatalogs(f.db, plan, keys);
+    NodeAssert.notEqual(plan.tree, original);
+    NodeAssert.equal(
+      NodeFS.readFileSync(output, "utf8"),
+      "catalogs=" + keys + "\ntree=" + plan.tree + "\n",
+    );
+    NodeAssert.equal(f.git(["rev-parse", "HEAD"]), makeCommit(f.db, plan));
+    NodeAssert.deepEqual(JSON.parse(f.git(["show", "HEAD:" + en])), {
+      [keep]: "T1",
+      [reused]: "Turn off",
+    });
+    NodeAssert.deepEqual(JSON.parse(f.git(["show", "HEAD:" + de])), {
+      [keep]: "T1",
+      [reused]: "Ausschalten",
+    });
+    NodeAssert.throws(() => restoreCatalogs(f.db, plan, keys), /overwrite/);
+    NodeAssert.throws(
+      () => restoreCatalogs(f.db, plan, "web-3333333333333333"),
+      /previously removed/,
+    );
+    NodeAssert.throws(() => restoreCatalogs(f.db, plan, "../web-" + reused), /Invalid/);
+  },
+);
 NodeTest.test("no silent pass for missing or skipped suites", () => {
   const report = {
     success: true,

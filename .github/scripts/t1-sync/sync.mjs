@@ -1,5 +1,5 @@
 import * as NodeFS from "node:fs";
-import { assemble, marker, official, repo, sha } from "./merge.mjs";
+import { assemble, marker, missingKeys, official, repo, restoreCatalogs, sha } from "./merge.mjs";
 import * as NodePath from "node:path";
 import { digest, checks, clean, pack, unpack } from "./resolve-conflicts.mjs";
 import { repair, audit } from "./candidate.mjs";
@@ -244,6 +244,44 @@ export async function runWorkflow(command) {
     throw new Error("Wrong repository or ref");
   const db = repo(process.cwd());
   const head = db.git(["rev-parse", "HEAD"]);
+  if (command === "catalogs") {
+    if (
+      env.GITHUB_JOB !== "verify" ||
+      !sha.test(env.UPSTREAM) ||
+      db.git(["rev-parse", "HEAD^"]) !== env.GITHUB_SHA ||
+      db.git(["rev-parse", "HEAD^{tree}"]) !== env.INITIAL_TREE ||
+      db.git(["show", "HEAD:" + marker]) !== env.UPSTREAM
+    )
+      throw new Error("Expected isolated candidate checkout");
+    const plan = {
+      head: env.GITHUB_SHA,
+      base: db.git(["show", env.GITHUB_SHA + ":" + marker]),
+      upstream: env.UPSTREAM,
+      tree: env.INITIAL_TREE,
+      blocked: [],
+      pending: new Map(),
+    };
+    const keys = missingKeys(db, plan.tree, (path) => NodeFS.readFileSync(path, "utf8"));
+    restoreCatalogs(db, plan, keys);
+    // Drop all generator output, then test only the deterministic commit.
+    db.git([
+      "restore",
+      "--worktree",
+      "--source=HEAD",
+      "--",
+      ...["web", "desktop", "mobile"].map((app) => "apps/" + app + "/src/i18n/translations"),
+    ]);
+    if (keys) {
+      db.git(["checkout", "--detach", "--quiet", makeCommit(db, plan)]);
+      summary("已从上游补回源码再次使用的翻译键 `" + keys + "`");
+    }
+    db.git(["diff", "--exit-code", "HEAD", "--"]);
+    if (db.git(["rev-parse", "HEAD^{tree}"]) !== plan.tree)
+      throw new Error("Restored candidate mismatch");
+    output("catalogs", keys);
+    output("tree", plan.tree);
+    return;
+  }
   if (head !== env.GITHUB_SHA) throw new Error("Wrong trusted checkout");
   const scheduled = env.GITHUB_EVENT_NAME === "schedule";
   const requested = modeFor(env.CONFIGURED_MODE, scheduled ? "auto" : env.REQUESTED_MODE);
@@ -301,6 +339,8 @@ export async function runWorkflow(command) {
     throw new Error("Wrong agent state");
   if (!ai && env.STATE) throw new Error("AI state not authorized");
   const plan = assemble(db, head, upstream, state);
+  if ((command === "audit" || command === "publish") && plan.tree)
+    restoreCatalogs(db, plan, env.RESTORE_KEYS);
   if (command !== "ai") report(plan, mode);
   if (planning) {
     if (plan.base === upstream) return;

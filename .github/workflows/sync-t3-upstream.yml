@@ -203,6 +203,7 @@ jobs:
           UPSTREAM: ${{ needs.plan.outputs.upstream }}
           STATE: ${{ needs.round5.outputs.state || needs.round4.outputs.state || needs.round3.outputs.state || needs.round2.outputs.state || needs.round1.outputs.state || needs.round0.outputs.state }}
           TESTED_TREE: ${{ needs.round5.outputs.tree || needs.round4.outputs.tree || needs.round3.outputs.tree || needs.round2.outputs.tree || needs.round1.outputs.tree || needs.round0.outputs.tree }}
+          RESTORE_KEYS: ${{ needs.round5.outputs.catalogs || needs.round4.outputs.catalogs || needs.round3.outputs.catalogs || needs.round2.outputs.catalogs || needs.round1.outputs.catalogs || needs.round0.outputs.catalogs }}
         run: node .github/scripts/t1-sync/sync.mjs audit
 
   publish:
@@ -242,4 +243,5 @@ jobs:
           UPSTREAM: ${{ needs.plan.outputs.upstream }}
           STATE: ${{ needs.round5.outputs.state || needs.round4.outputs.state || needs.round3.outputs.state || needs.round2.outputs.state || needs.round1.outputs.state || needs.round0.outputs.state }}
           TESTED_TREE: ${{ needs.round5.outputs.tree || needs.round4.outputs.tree || needs.round3.outputs.tree || needs.round2.outputs.tree || needs.round1.outputs.tree || needs.round0.outputs.tree }}
+          RESTORE_KEYS: ${{ needs.round5.outputs.catalogs || needs.round4.outputs.catalogs || needs.round3.outputs.catalogs || needs.round2.outputs.catalogs || needs.round1.outputs.catalogs || needs.round0.outputs.catalogs }}
         run: node .github/scripts/t1-sync/sync.mjs publish

@@ -82,3 +82,16 @@ export function mergeCatalog(texts) {
   }
   return "{\n" + output.join(",\n") + "\n}\n";
 }
+
+// Generated text is never copied into the candidate. Only restore entries from pinned Git blobs.
+export function restoreEntries(current, source, ids) {
+  const old = entries(current);
+  const upstream = entries(source);
+  const output = Array.from(old.values(), (item) => item.entry);
+  for (const id of ids) {
+    if (old.has(id)) throw new Error("Cannot overwrite an existing translation");
+    if (!upstream.has(id)) throw new Error("Missing upstream translation " + id);
+    output.push(upstream.get(id).entry);
+  }
+  return "{\n" + output.join(",\n") + "\n}\n";
+}
