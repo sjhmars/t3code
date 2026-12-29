@@ -4,6 +4,7 @@ import * as NodePath from "node:path";
 import { digest, checks, clean, pack, unpack } from "./resolve-conflicts.mjs";
 import { repair, audit } from "./candidate.mjs";
 import { probe } from "./headless.mjs";
+import { budgetLimit, formatCny } from "./meter.mjs";
 import { verificationTests } from "./test-policy.mjs";
 
 const env = process.env;
@@ -306,7 +307,9 @@ export async function runWorkflow(command) {
       summary("只测试合成代码，不发布。");
     } else if (command === "ai") {
       const spent = await probe();
-      summary("Headless 跨文件编辑和会话续接通过，预计费用 " + (spent / 1e6).toFixed(4) + " 元。");
+      summary(
+        "Headless 跨文件编辑和会话续接通过，按 API 用量估算费用 " + formatCny(spent) + " 元。",
+      );
     } else throw new Error("Invalid probe command");
     return;
   }
@@ -370,9 +373,9 @@ export async function runWorkflow(command) {
       if (!next.tree || next.pending.size) throw new Error("Unresolved candidate");
       NodeFS.writeFileSync(stateFile, JSON.stringify(state));
       output("state", digest(state));
-      output("remaining", String(state.repairs < 5));
+      output("remaining", String(state.repairs < 5 && state.spent < budgetLimit(env.BUDGET)));
     } finally {
-      summary("合并和修复预计费用 " + (state.spent / 1e6).toFixed(4) + " 元。");
+      summary("合并和修复按 API 用量累计估算费用 " + formatCny(state.spent) + " 元。");
     }
     return;
   }
@@ -404,7 +407,7 @@ export async function runWorkflow(command) {
       );
       output("tree", plan.tree);
     } finally {
-      summary("含复核累计估算费用约 " + (state.spent / 1e6).toFixed(4) + " 元。");
+      summary("含复核按 API 用量累计估算费用 " + formatCny(state.spent) + " 元。");
     }
     return;
   }

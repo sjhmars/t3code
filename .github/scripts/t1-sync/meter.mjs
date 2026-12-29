@@ -2,24 +2,26 @@ import * as NodeHttp from "node:http";
 import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeEvents from "node:events";
 
-// CNY per million uncached Flash input tokens. Include the entire retry window
-// before a peak begins. Treat weekday holidays as ordinary weekdays.
+// One off-peak cache hit costs 0.00000002 CNY. Keep it exact across requests and jobs.
+const unitsPerCny = 100_000_000;
+export const formatCny = (amount) => (amount / unitsPerCny).toFixed(4);
+export function budgetLimit(setting) {
+  const cny = setting === undefined || setting === "" ? 10 : Number(setting);
+  const limit = Math.round(cny * unitsPerCny);
+  if (!Number.isSafeInteger(limit) || limit <= 0) throw new Error("Invalid T1_SYNC_BUDGET_CNY");
+  return limit;
+}
+
+// CNY per million uncached Flash input tokens. Treat weekday holidays as ordinary weekdays.
 export function inputRate(instant) {
   const local = new Date(instant + 8 * 3600000);
   const minutes = local.getUTCHours() * 60 + local.getUTCMinutes();
   if (!Number.isFinite(minutes)) throw new Error("Missing billing clock");
   const weekday = local.getUTCDay() > 0 && local.getUTCDay() < 6;
   return weekday &&
-    ((minutes >= 9 * 60 - 15 && minutes < 12 * 60) ||
-      (minutes >= 14 * 60 - 15 && minutes < 18 * 60))
+    ((minutes >= 9 * 60 && minutes < 12 * 60) || (minutes >= 14 * 60 && minutes < 18 * 60))
     ? 2
     : 1;
-}
-
-export function reservation(bytes, maxOutput, rate) {
-  // A serialized request can be several times larger than Flash's 1M context.
-  const inputBound = Math.min(bytes + 2048, 1_048_576);
-  return (inputBound + maxOutput * 4) * rate;
 }
 
 // The credential never enters the worker. Only the Messages API on this fixed origin is reachable.
@@ -43,6 +45,7 @@ export function meter({
     throw new Error("Invalid Headless configuration");
   let failed,
     active = false,
+    tokens = 0,
     calls = 0;
   async function forward(req, res) {
     if (
@@ -67,20 +70,11 @@ export function meter({
     )
       throw new Error("Unexpected model or stream");
     data.max_tokens = Math.min(data.max_tokens, 16384);
-    const before = state.spent;
-    const rate = inputRate(now());
-    const reserve = reservation(length, data.max_tokens, rate);
-    if (before + reserve > limit)
+    // Requests are serialized. A completed response can cross the limit and still be used.
+    if (state.spent >= limit)
       throw new Error(
-        "T1 sync AI budget exhausted. Spent " +
-          (before / 1e6).toFixed(4) +
-          " reserve " +
-          (reserve / 1e6).toFixed(4) +
-          " limit " +
-          (limit / 1e6).toFixed(4) +
-          " CNY",
+        `T1 sync AI budget exhausted. Estimated spent ${formatCny(state.spent)} limit ${formatCny(limit)} CNY. Next request blocked.`,
       );
-    state.spent += reserve;
     const send = () =>
       request("https://api.deepseek.com/anthropic/v1/messages", {
         method: "POST",
@@ -94,6 +88,7 @@ export function meter({
         },
         body: JSON.stringify(data),
       });
+    let rate = inputRate(now());
     let response = await send();
     // Retry only explicit transient rejections, never an ambiguous partial stream or auth failure.
     for (
@@ -105,6 +100,7 @@ export function meter({
       if (!Number.isFinite(pause) || pause > 30 || pause < 0) break;
       await response.body?.cancel();
       await delay(pause * 1000);
+      rate = inputRate(now());
       response = await send();
     }
     if (!response.ok) throw new Error("DeepSeek HTTP " + response.status);
@@ -148,16 +144,15 @@ export function meter({
     parse(partial);
     if (!stop || ![input + cached, output].every((n) => Number.isSafeInteger(n) && n > 0))
       throw new Error("Missing DeepSeek stream usage");
-    state.spent = before + (input + output * 4) * rate + Math.ceil((cached * rate) / 50);
-    if (calls % 10 === 0)
+    const total = state.spent + ((input + output * 4) * 100 + cached * 2) * rate;
+    if (!Number.isSafeInteger(total)) throw new Error("Invalid DeepSeek usage total");
+    state.spent = total;
+    tokens += input + cached + output;
+    if (calls % 10 === 0 || total >= limit)
       console.log(
-        "Headless model calls " +
-          (calls + 1) +
-          ", cumulative estimated CNY " +
-          (state.spent / 1e6).toFixed(4),
+        `Headless model calls ${calls + 1}, cumulative estimated CNY ${formatCny(total)} / ${formatCny(limit)}`,
       );
     calls++;
-    if (state.spent > limit) throw new Error("T1 sync AI budget exceeded");
   }
   const server = NodeHttp.createServer(async (req, res) => {
     if (failed || active) {
@@ -177,6 +172,9 @@ export function meter({
   });
   return {
     server,
+    get tokens() {
+      return tokens;
+    },
     async listen(socket) {
       server.listen(socket);
       await NodeEvents.once(server, "listening");

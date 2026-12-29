@@ -4,7 +4,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeReadline from "node:readline";
-import { meter } from "./meter.mjs";
+import { budgetLimit, meter } from "./meter.mjs";
 import { instructions } from "./resolve-conflicts.mjs";
 
 const image =
@@ -36,13 +36,18 @@ async function invoke(args, prompt, session, synthetic) {
     child.once("error", reject);
     child.once("close", resolve);
   });
-  // The CLI streams private reasoning and source. Only consume the terminal status.
+  // Keep only numeric usage and the terminal event. Never log raw CLI output.
   let last,
+    stepTokens = 0,
     invalid = false;
   const lines = NodeReadline.createInterface({ input: child.stdout });
   lines.on("line", (line) => {
     try {
       last = JSON.parse(line);
+      if (last?.type === "status" && last.phase === "step_end" && stepTokens !== undefined) {
+        const count = last.usage?.totalTokens;
+        stepTokens = Number.isSafeInteger(count) && count >= 0 ? stepTokens + count : undefined;
+      }
     } catch {
       invalid = true;
     }
@@ -85,20 +90,19 @@ async function invoke(args, prompt, session, synthetic) {
     console.warn("Synthetic probe diagnostics " + detail);
   }
   if (invalid) throw new Error("Headless protocol or stdin failure");
-  return completed(code, last, session);
+  return { result: completed(code, last, session), stepTokens };
 }
 
 export async function withAgent(root, state, kind, callback) {
   const { MODEL, DEEPSEEK_API_KEY: key, BUDGET, TOOL_DIR: tools } = process.env;
   if (MODEL && MODEL !== "deepseek-flash") throw new Error("Unsupported Headless model");
-  const budget = Math.floor(Number(BUDGET || 5) * 1e6);
   const token = "sk-" + NodeCrypto.randomBytes(20).toString("hex");
   const readonly = kind === "audit";
   const gateway = meter({
     key,
     token,
     state,
-    limit: kind === "edit" ? Math.floor(budget * 0.85) : budget,
+    limit: budgetLimit(BUDGET),
   });
   const socket = NodePath.join(root, "gateway", "model.sock");
   const bind = (source, target, ro = true) => ["-v", source + ":" + target + (ro ? ":ro" : "")];
@@ -179,7 +183,8 @@ export async function withAgent(root, state, kind, callback) {
         12 * 60000,
       );
       try {
-        const result = await invoke(
+        const priorTokens = gateway.tokens;
+        const { result, stepTokens } = await invoke(
           args,
           kind === "probe"
             ? prompt
@@ -190,6 +195,10 @@ export async function withAgent(root, state, kind, callback) {
           kind === "probe",
         );
         gateway.check();
+        const apiTokens = gateway.tokens - priorTokens;
+        console.log(`Token usage: API ${apiTokens}, Headless ${stepTokens ?? "incomplete"}`);
+        if (stepTokens !== undefined && stepTokens !== apiTokens)
+          console.warn("Token totals differ. Only API usage counts toward the budget.");
         session = result.sessionId;
         return result.text.trim();
       } catch (error) {

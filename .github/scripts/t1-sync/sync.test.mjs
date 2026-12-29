@@ -10,7 +10,7 @@ import { mergeCatalog, editable, pack, unpack } from "./resolve-conflicts.mjs";
 import { canPushMain, checkTests, makeCommit, modeFor, replayTarget, publishGit } from "./sync.mjs";
 import { testContext, testProblem, testPath, verificationTests } from "./test-policy.mjs";
 import { audit, repair } from "./candidate.mjs";
-import { inputRate, meter, reservation } from "./meter.mjs";
+import { budgetLimit, formatCny, inputRate, meter } from "./meter.mjs";
 import { completed } from "./headless.mjs";
 
 // A parent pre-commit check may run with a temporary index. Keep all fixture writes local.
@@ -503,35 +503,49 @@ NodeTest.test("requires a completed terminal event from the correct session", ()
 
 NodeTest.test("gateway enforces model, cost, usage and credential boundaries", async () => {
   const clock = (time) => Date.parse("2026-12-29T" + time + ":00+08:00");
-  for (const time of ["08:45", "09:00", "11:59", "13:45", "14:00", "17:59"])
+  for (const time of ["09:00", "11:59", "14:00", "17:59"])
     NodeAssert.equal(inputRate(clock(time)), 2);
-  for (const time of ["03:17", "08:44", "12:00", "13:44", "18:00"])
+  for (const time of ["03:17", "08:59", "12:00", "13:59", "18:00"])
     NodeAssert.equal(inputRate(clock(time)), 1);
   NodeAssert.equal(inputRate(Date.parse("2026-12-27T10:00:00+08:00")), 1);
-  NodeAssert.equal(reservation(1317000, 16384, 2), 2228224);
-  NodeAssert.ok(1504000 + reservation(1317000, 16384, 2) < 4250000);
-  for (const mode of [
-    "ok",
-    "no-usage",
-    "wrong-model",
-    "no-budget",
-    "wrong-key",
-    "http-failure",
-    "retry",
-    "bad-usage",
-    "overloaded",
+  const budget = budgetLimit("");
+  NodeAssert.equal(formatCny(budget), "10.0000");
+  NodeAssert.equal(budgetLimit(undefined), budget);
+  for (const bad of ["0", "-1", "invalid"]) NodeAssert.throws(() => budgetLimit(bad));
+  // 100 uncached, 12 cached, 10 output at peak = CNY 0.00028048.
+  const peak = 28_048;
+  for (const { mode, expectedCalls, start = 0, limit = budget, cost = 0 } of [
+    { mode: "ok", expectedCalls: 1, cost: peak },
+    {
+      mode: "large",
+      expectedCalls: 1,
+      start: budgetLimit("2.0451"),
+      limit: budgetLimit("4.25"),
+      cost: peak,
+    },
+    { mode: "exact", expectedCalls: 1, start: budget - peak, cost: peak },
+    { mode: "over", expectedCalls: 1, start: budget - 1, cost: peak },
+    { mode: "no-budget", expectedCalls: 0, start: budget },
+    { mode: "no-usage", expectedCalls: 1 },
+    { mode: "wrong-model", expectedCalls: 0 },
+    { mode: "wrong-key", expectedCalls: 0 },
+    { mode: "http-failure", expectedCalls: 1 },
+    { mode: "retry", expectedCalls: 2, cost: peak / 2 },
+    { mode: "bad-usage", expectedCalls: 1 },
+    { mode: "overloaded", expectedCalls: 3 },
   ]) {
-    const state = fresh();
+    const state = { ...fresh(), spent: start };
     let calls = 0;
     const gateway = meter({
       key: "server-secret",
-      now: () => clock(mode === "retry" ? "03:17" : "09:00"),
+      now: () => clock(mode === "retry" && calls === 1 ? "12:00" : "11:59"),
       delay: async () => {},
       token: "temporary",
       state,
-      limit: mode === "no-budget" ? 1 : 5000000,
+      limit,
       request: async (url, opts) => {
         calls++;
+        NodeAssert.equal(state.spent, start);
         NodeAssert.equal(url, "https://api.deepseek.com/anthropic/v1/messages");
         NodeAssert.equal(opts.headers["x-api-key"], "server-secret");
         NodeAssert.equal(opts.headers.authorization, undefined);
@@ -545,7 +559,10 @@ NodeTest.test("gateway enforces model, cost, usage and credential boundaries", a
               usage: { input_tokens: 100, cache_read_input_tokens: mode === "bad-usage" ? -1 : 12 },
             },
           },
-          { type: "message_delta", usage: { output_tokens: 10 } },
+          {
+            type: "message_delta",
+            usage: { input_tokens: 100, cache_read_input_tokens: 12, output_tokens: 10 },
+          },
           { type: "message_stop" },
         ];
         return new Response(
@@ -559,47 +576,47 @@ NodeTest.test("gateway enforces model, cost, usage and credential boundaries", a
     await gateway.listen({ host: "127.0.0.1", port: 0 });
     try {
       // Match the socket bridge's HTTP client. Fetch blocks some ephemeral test ports.
-      await new Promise((resolve, reject) => {
-        const req = NodeHttp.request(
-          {
-            host: "127.0.0.1",
-            port: gateway.server.address().port,
-            path: "/anthropic/v1/messages",
-            method: "POST",
-            headers: {
-              "x-api-key": mode === "wrong-key" ? "invalid" : "temporary",
-              authorization: "private",
+      const send = () =>
+        new Promise((resolve, reject) => {
+          const req = NodeHttp.request(
+            {
+              host: "127.0.0.1",
+              port: gateway.server.address().port,
+              path: "/anthropic/v1/messages",
+              method: "POST",
+              headers: {
+                "x-api-key": mode === "wrong-key" ? "invalid" : "temporary",
+                authorization: "private",
+              },
             },
-          },
-          (res) => {
-            res.once("error", reject);
-            res.once("end", resolve);
-            res.resume();
-          },
-        );
-        req.once("error", reject);
-        req.end(
-          JSON.stringify({
-            model: mode === "wrong-model" ? "other" : "deepseek-flash",
-            stream: true,
-            max_tokens: 500,
-          }),
-        );
-      });
-      if (mode === "ok" || mode === "retry") {
+            (res) => {
+              res.once("error", reject);
+              res.once("end", () => resolve(res.statusCode));
+              res.resume();
+            },
+          );
+          req.once("error", reject);
+          req.end(
+            JSON.stringify({
+              model: mode === "wrong-model" ? "other" : "deepseek-flash",
+              stream: true,
+              max_tokens: 16384,
+              messages: mode === "large" ? [{ role: "user", content: "x".repeat(1_317_000) }] : [],
+            }),
+          );
+        });
+      const status = await send();
+      if (cost) {
+        NodeAssert.equal(status, 200);
         gateway.check();
-        NodeAssert.equal(state.spent, mode === "retry" ? 141 : 281);
+        NodeAssert.equal(gateway.tokens, 122);
+        if (mode === "exact" || mode === "over") {
+          NodeAssert.equal(await send(), 403);
+          NodeAssert.throws(() => gateway.check(), /budget exhausted/);
+        }
       } else NodeAssert.throws(() => gateway.check());
-      NodeAssert.equal(
-        calls,
-        mode === "overloaded"
-          ? 3
-          : mode === "retry"
-            ? 2
-            : ["ok", "no-usage", "http-failure", "bad-usage"].includes(mode)
-              ? 1
-              : 0,
-      );
+      NodeAssert.equal(calls, expectedCalls, mode);
+      NodeAssert.equal(state.spent, start + cost, mode);
     } finally {
       gateway.close();
     }
