@@ -3,6 +3,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { catalog, mergeCatalog, clean, checks, editable } from "./resolve-conflicts.mjs";
+import { relatedTests, testPath, testContext, testProblem } from "./test-policy.mjs";
 
 export const marker = ".github/t3-upstream-revision";
 export const official = "https://github.com/pingdotgg/t3code.git";
@@ -11,9 +12,15 @@ const zero = "0".repeat(40);
 const workflow = /^\.github\/workflows(?:\/|$)/i;
 const control =
   /^\.github\/(?:T1_RULES\.md|scripts\/t1-sync(?:\/|$)|t3-upstream-revision(?:\/|$))/i;
-// Changes to execution controls, permissions and tests still need review.
+// Test adaptations have their own verification and review path.
 const sensitive =
-  /(?:^\.|^scripts\/|^infra\/|(?:^|\/)(?:package\.json|.*lock.*ya?ml|pnpm-.*|.*\.config\.[^/]+)$|auth|credentials?|permission|secret|security|(?:^|\/)\.env|\.test\.|\.sh$|\.ps1$|\.cmd$|\.exe$)/i;
+  /(?:^\.|^infra\/|(?:^|\/)(?:package\.json|.*lock.*ya?ml|pnpm-.*|.*\.config\.[^/]+)$|auth|credentials?|permission|secret|security|(?:^|\/)\.env|\.sh$|\.ps1$|\.cmd$|\.exe$)/i;
+function needsReview(path) {
+  return (
+    sensitive.test(path) ||
+    (!testPath(path) && (/^scripts\//.test(path) || /\.(test|spec)\./.test(path)))
+  );
+}
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 function run(args, { cwd, env = {}, input, allow = [0] } = {}) {
   const p = NodeChildProcess.spawnSync("git", args, {
@@ -77,7 +84,7 @@ function validPath(path) {
 }
 const same = (a, b) => a?.mode === b?.mode && a?.id === b?.id;
 const regular = (file) => file?.mode === "100644";
-function mergeFile(db, dir, path, files, pending) {
+function mergeFile(db, dir, path, files, pending, test) {
   for (const f of files) if (f.size > 4 * 1024 * 1024) return null;
   let texts;
   try {
@@ -117,8 +124,8 @@ function mergeFile(db, dir, path, files, pending) {
   );
   const merged = utf8.decode(result.stdout);
   if (result.status === 0) return merged;
-  if (!editable(path) || !texts.every(clean)) return null;
-  pending.set(path, { path, base: texts[0], local: texts[1], upstream: texts[2] });
+  if (!test && (!editable(path) || !texts.every(clean))) return null;
+  pending.set(path, test ?? { path, base: texts[0], local: texts[1], upstream: texts[2] });
   return merged;
 }
 
@@ -132,7 +139,18 @@ function validate(db, base, target, output, policy) {
   }
   for (const file of policy.tests) {
     if (!regular(target.get(file))) output.block(file, "required test missing");
-    else if (!same(base.get(file), target.get(file))) output.review.add(file);
+    else if (!same(base.get(file), target.get(file)) && !output.tests.has(file))
+      output.review.add(file);
+  }
+  for (const [path, info] of output.tests) {
+    const file = target.get(path);
+    if (!regular(file)) {
+      output.block(path, "missing related test");
+      continue;
+    }
+    const source = info.mask(db.blob(file.id));
+    const problem = testProblem(info, source);
+    if (problem) output.block(path, problem);
   }
   const patch = db.git([
     "diff",
@@ -180,6 +198,8 @@ export function assemble(db, head, upstream, state = {}, policy = checks) {
     blocked: [],
     review: new Set(),
     pending: new Map(),
+    tests: new Map(),
+    changedTests: new Set(),
     merged: [],
     block(path, reason) {
       this.blocked.push({ path, reason });
@@ -187,14 +207,28 @@ export function assemble(db, head, upstream, state = {}, policy = checks) {
   };
   if (saved === upstream) return result;
   const [base, ours, theirs] = [saved, head, upstream].map(db.tree);
+  const related = relatedTests(base, ours, theirs, policy.tests);
   const files = new Map();
   for (const [path, u] of theirs) {
     const b = base.get(path),
       h = ours.get(path);
+    if (related.has(path)) {
+      for (const f of [b, h, u]) if (f) files.set(f.id, f);
+    }
     if (!h || !b || same(b, u) || same(h, b) || same(h, u) || workflow.test(path)) continue;
     for (const file of [b, h, u]) files.set(file.id, file);
   }
   db.preload(files);
+  for (const path of related) {
+    const versions = [base.get(path), ours.get(path), theirs.get(path)];
+    if (versions.some((f) => f && (!regular(f) || f.size > 2000000))) continue;
+    const info = testContext(
+      path,
+      versions.map((f) => (f ? db.blob(f.id) : null)),
+    );
+    if (info) result.tests.set(path, info);
+    else result.review.add(path);
+  }
   const updates = new Map();
   const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t1-merge-"));
   const index = { env: { GIT_INDEX_FILE: NodePath.join(dir, "index") } };
@@ -211,7 +245,12 @@ export function assemble(db, head, upstream, state = {}, policy = checks) {
       if (same(h, u)) continue;
       result.changes++;
       result.changed.add(path);
-      if (sensitive.test(path)) result.review.add(path);
+      const test = result.tests.get(path);
+      if (testPath(path)) {
+        result.changedTests.add(path);
+        if (!u || (h && !test)) result.review.add(path);
+      }
+      if (needsReview(path)) result.review.add(path);
       if ((b && !regular(b)) || (u && !regular(u)) || (h && !regular(h))) {
         if (!same(b, h)) {
           result.block(path, "mode, symlink or executable conflict");
@@ -231,12 +270,14 @@ export function assemble(db, head, upstream, state = {}, policy = checks) {
 
       const prior = result.pending.size;
       if (!h || !u || !b) {
-        if (!editable(path) || [h, u, b].some((f) => f && f.size > 240000)) {
+        if ((!editable(path) && !test) || [h, u, b].some((f) => f && f.size > 240000)) {
           result.block(path, "unsafe or oversized deletion/addition");
           continue;
         }
         const read = (f) => (f ? db.blob(f.id) : null);
-        const data = { local: read(h), base: read(b), upstream: read(u) };
+        const data = test
+          ? { local: test.local, base: test.base, upstream: test.upstream }
+          : { local: read(h), base: read(b), upstream: read(u) };
         if (!Object.values(data).every((v) => v === null || clean(v))) {
           result.block(path, "unsafe conflict content");
           continue;
@@ -254,7 +295,7 @@ export function assemble(db, head, upstream, state = {}, policy = checks) {
         updates.set(path, { mode: "100644", id: db.hash(marked) });
         continue;
       }
-      const merged = mergeFile(db, dir, path, [b, h, u], result.pending);
+      const merged = mergeFile(db, dir, path, [b, h, u], result.pending, test);
       if (merged === null) {
         result.block(path, "overlapping edits require manual review");
         continue;
@@ -267,21 +308,32 @@ export function assemble(db, head, upstream, state = {}, policy = checks) {
     for (const [path, content] of Object.entries(state.files ?? {})) {
       const file = updates.has(path) ? updates.get(path) : ours.get(path);
       const conflict = result.pending.get(path);
+      const test = result.tests.get(path);
       const deletion =
         content === null && conflict && (conflict.local === null || conflict.upstream === null);
       if (
         !validPath(path) ||
-        !editable(path) ||
+        (!editable(path) && !test) ||
         !regular(file) ||
         (!deletion && (!clean(content) || Buffer.byteLength(content) > 2000000))
       )
         throw new Error("Invalid agent change: " + path);
       if (content !== null && !content.trim() && !deletion)
         throw new Error("Empty replacement: " + path);
+      if (test) {
+        const problem = testProblem(test, content);
+        if (problem) throw new Error("Invalid test change: " + path + " " + problem);
+        result.changedTests.add(path);
+      }
       if (conflict && result.pending.delete(path)) result.merged.push(path);
-      if (!result.changed.has(path) || sensitive.test(path)) result.review.add(path);
+      if ((!result.changed.has(path) && !test) || needsReview(path)) result.review.add(path);
       result.changed.add(path);
-      updates.set(path, deletion ? undefined : { mode: file.mode, id: db.hash(content) });
+      updates.set(
+        path,
+        deletion
+          ? undefined
+          : { mode: file.mode, id: db.hash(test ? test.restore(content) : content) },
+      );
     }
     updates.set(marker, { mode: "100644", id: db.hash(upstream + "\n") });
     db.git(["read-tree", head], index);

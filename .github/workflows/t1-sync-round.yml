@@ -161,7 +161,7 @@ jobs:
           set -euo pipefail
           exec > >(tee "$RUNNER_TEMP/check.log") 2>&1
           vp run build:desktop
-          mapfile -t tests < <(node -p "require('./.github/scripts/t1-sync/t1-protection.json').tests.join('\n')")
+          mapfile -t tests < "$RUNNER_TEMP/t1-tests.txt"
           test "${#tests[@]}" -gt 0
           vp test run "${tests[@]}" --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/results.json"
           node .github/scripts/t1-sync/sync.mjs check-tests "$RUNNER_TEMP/results.json"

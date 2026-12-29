@@ -4,6 +4,7 @@ import * as NodePath from "node:path";
 import { digest, checks, clean, pack, unpack } from "./resolve-conflicts.mjs";
 import { repair, audit } from "./candidate.mjs";
 import { probe } from "./headless.mjs";
+import { verificationTests } from "./test-policy.mjs";
 
 const env = process.env;
 const repository = "sjhmars/t3code";
@@ -52,6 +53,10 @@ function report(plan, mode) {
       plan.review.size,
   );
   if (plan.base === plan.upstream) summary("没有新的上游提交。");
+  if (plan.tests.size) {
+    summary("\n### 与 T1 功能一同合并和复核的测试\n");
+    for (const path of plan.tests.keys()) summary("- `" + display(path) + "`");
+  }
   if (plan.pending.size) {
     summary("\n### 待 AI 合并的文件\n");
     for (const q of plan.pending.values()) summary("- `" + display(q.path) + "` · 三方冲突");
@@ -125,7 +130,7 @@ async function publish(db, plan, mode) {
   if (!env.GH_TOKEN || !["review", "auto"].includes(mode) || plan.tree !== env.TESTED_TREE)
     throw new Error("Untested tree or unauthorized mode");
   const commit = makeCommit(db, plan);
-  const direct = mode === "auto" && !plan.review.size;
+  const direct = canPushMain(plan, mode, env.AUDITED_TREE);
   const branch = direct
     ? "main"
     : "t1-sync/" + digest([plan.head, plan.upstream, plan.tree]).slice(0, 20);
@@ -178,6 +183,17 @@ async function publish(db, plan, mode) {
   );
 }
 
+export function canPushMain(plan, mode, audited) {
+  return (
+    mode === "auto" &&
+    !!plan.tree &&
+    !plan.pending.size &&
+    !plan.blocked.length &&
+    !plan.review.size &&
+    (!plan.changedTests.size || audited === plan.tree)
+  );
+}
+
 export function checkTests(report, expected = checks.tests) {
   if (!report.success || !report.numPassedTests || report.numFailedTests)
     throw new Error("Failed T1 tests");
@@ -212,7 +228,10 @@ export async function runWorkflow(command) {
   }
   if (command === "check-tests") {
     const results = JSON.parse(NodeFS.readFileSync(process.argv[3], "utf8"));
-    checkTests(results);
+    const paths = NodeFS.readFileSync(NodePath.join(env.RUNNER_TEMP, "t1-tests.txt"), "utf8")
+      .trim()
+      .split("\n");
+    checkTests(results, [...new Set([...checks.tests, ...paths])]);
     if (env.GITHUB_OUTPUT) output("passed", results.numPassedTests);
     return;
   }
@@ -296,7 +315,7 @@ export async function runWorkflow(command) {
     }
     output("mode", mode);
     output("upstream", upstream);
-    output("solve", String(plan.pending.size > 0));
+    output("solve", String(plan.pending.size > 0 || (ai && plan.tests.size > 0)));
     output("ai", String(ai));
     return;
   }
@@ -324,6 +343,9 @@ export async function runWorkflow(command) {
     db.git(["checkout", "--detach", "--quiet", commit]);
     if (db.git(["rev-parse", "HEAD^{tree}"]) !== plan.tree)
       throw new Error("Candidate checkout mismatch");
+    const paths = verificationTests(plan, state);
+    NodeFS.writeFileSync(NodePath.join(env.RUNNER_TEMP, "t1-tests.txt"), paths.join("\n") + "\n");
+    summary("专项验证包含 " + paths.length + " 个文件，覆盖固定用例和本轮 Agent 改过的测试。");
     output("tree", plan.tree);
     return;
   }

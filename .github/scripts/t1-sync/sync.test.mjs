@@ -6,7 +6,8 @@ import * as NodePath from "node:path";
 import * as NodeTest from "node:test";
 import { assemble, marker, repo } from "./merge.mjs";
 import { mergeCatalog, editable, pack, unpack } from "./resolve-conflicts.mjs";
-import { checkTests, makeCommit, modeFor, replayTarget, publishGit } from "./sync.mjs";
+import { canPushMain, checkTests, makeCommit, modeFor, replayTarget, publishGit } from "./sync.mjs";
+import { testContext, testProblem, testPath, verificationTests } from "./test-policy.mjs";
 import { audit, repair } from "./candidate.mjs";
 import { meter } from "./meter.mjs";
 import { completed } from "./headless.mjs";
@@ -160,7 +161,7 @@ NodeTest.test(
   },
 );
 
-NodeTest.test("no file-count ceiling and no model access to rules, tests or secrets", (t) => {
+NodeTest.test("no file-count ceiling or blanket write access to tests, rules or secrets", (t) => {
   const files = Object.fromEntries(Array.from({ length: 121 }, (_, i) => ["file" + i, "code"]));
   const f = fixture(t, {}, {}, files);
   const plan = f.build();
@@ -237,12 +238,16 @@ NodeTest.test("no silent pass for missing or skipped suites", () => {
 });
 
 NodeTest.test(
-  "agent can adapt callers but not tests, controls, unrelated deletions or escaped paths",
+  "agent can adapt callers but not unrelated tests, controls, deletions or escaped paths",
   async (t) => {
     const other = "apps/web/src/caller.ts";
     const f = fixture(
       t,
-      { [file]: "old\n", [other]: "read()\n" },
+      {
+        [file]: "old\n",
+        [other]: "read()\n",
+        "apps/server/src/a.test.ts": "it('unrelated',()=>check())",
+      },
       { [file]: "local\n" },
       { [file]: "upstream\n" },
     );
@@ -293,6 +298,113 @@ NodeTest.test(
     NodeAssert.equal(report.passed, 42);
   },
 );
+
+NodeTest.test(
+  "merge fork regressions and upstream scenarios together, including clean but incompatible expectations",
+  async (t) => {
+    const suite = "apps/web/src/search.test.ts";
+    const ordinary = "packages/shared/src/ordinary.test.ts";
+    const identity = "apps/desktop/src/identity.test.ts";
+    const shared = 'it("label",()=>expect(name).toBe("T3"));\n';
+    const t1 = shared.replace("T3", "T1");
+    const upstream = shared.replace("T3", "Beta");
+    const anchor = "// search\n// settings\n// group\n// localized\n";
+    const fork = 'it("no polling",()=>expect(ids()).not.toContain("git-fetch-interval"));\n';
+    const german =
+      'it("German",()=>expect(ids("Hintergrund")).toEqual(["keep-awake","git-fetch-interval"]));\n';
+    const f = fixture(
+      t,
+      { [suite]: anchor, [identity]: shared },
+      { [suite]: fork + anchor, [identity]: t1 },
+      { [suite]: anchor + german, [identity]: upstream, [ordinary]: shared },
+    );
+    const plan = f.build();
+    NodeAssert.deepEqual([...plan.pending.keys()], [identity]);
+    NodeAssert.ok(plan.tests.has(suite));
+    NodeAssert.equal(plan.tests.has(ordinary), false);
+    const adapted = fork + anchor + german.replace(',"git-fetch-interval"', "");
+    const state = fresh();
+    await repair(
+      f.db,
+      plan,
+      state,
+      () => {},
+      "",
+      async (root, _s, _kind, run) =>
+        run(async (prompt) => {
+          NodeAssert.ok(prompt.includes(suite));
+          NodeAssert.equal(
+            JSON.parse(NodeFS.readFileSync(NodePath.join(root, "context", suite + ".json"))).local,
+            fork + anchor,
+          );
+          NodeFS.writeFileSync(NodePath.join(root, "work", identity), t1);
+          NodeFS.writeFileSync(NodePath.join(root, "work", suite), adapted);
+          return "ok";
+        }),
+      testTools,
+    );
+    const merged = f.build(state);
+    NodeAssert.ok(merged.tree);
+    NodeAssert.deepEqual(merged.blocked, []);
+    NodeAssert.ok(verificationTests(merged, state).includes(suite));
+    NodeAssert.ok(verificationTests(merged, state).includes(ordinary));
+    NodeAssert.equal(canPushMain(merged, "auto", f.u), false);
+    NodeAssert.equal(canPushMain(merged, "auto", undefined), false);
+    NodeAssert.equal(canPushMain(merged, "auto", merged.tree), true);
+    NodeAssert.equal(canPushMain(merged, "review", merged.tree), false);
+    for (const replacement of [
+      null,
+      german,
+      adapted.replace("it(", "it.skip("),
+      adapted.replace("it(", "it.only("),
+      adapted.replace(
+        'expect(ids()).not.toContain("git-fetch-interval")',
+        "expect(true).toBe(true)",
+      ),
+    ]) {
+      NodeAssert.throws(
+        () => f.build({ files: { ...state.files, [suite]: replacement } }),
+        /Invalid/,
+      );
+    }
+    await NodeAssert.rejects(
+      audit(f.db, merged, state, merged.tree, 42, async () => "T1_BLOCKED weakened assertions"),
+      /weakened assertions/,
+    );
+    await audit(f.db, merged, state, merged.tree, 42, async (root, _s, _kind, run) =>
+      run(async () => {
+        const report = JSON.parse(
+          NodeFS.readFileSync(NodePath.join(root, "context", "report.json")),
+        );
+        NodeAssert.ok(report.editedTests.includes(suite));
+        NodeAssert.ok(report.selected.some((s) => s.path === identity && s.base === "upstream"));
+        return "T1_PASS";
+      }),
+    );
+  },
+);
+
+NodeTest.test("test edits cannot expose or replace protected fixture values", () => {
+  const path = "apps/server/src/vcs/GitVcsDriverCore.test.ts";
+  const value = 'const secret = "fake-for-the-unit-test";';
+  const info = testContext(path, [value, value, value]);
+  NodeAssert.ok(!JSON.stringify(info).includes("fake-for-the-unit-test"));
+  NodeAssert.equal(info.restore(info.local), value);
+  NodeAssert.throws(() => info.restore(""), /protected/);
+  NodeAssert.throws(() => info.restore(info.local + "\n" + info.local), /protected/);
+  NodeAssert.equal(
+    testContext(path, [value, value, 'const secret = "other-untrusted-value";']),
+    null,
+  );
+  NodeAssert.equal(testProblem(info, null), "cannot remove a related test");
+  for (const bad of [
+    "scripts/check-changed.test.ts",
+    "apps/foo/vitest.config.test.ts",
+    "apps/foo/fixtures/x.test.ts",
+    ".github/scripts/t1-sync/sync.test.mjs",
+  ])
+    NodeAssert.equal(testPath(bad), false);
+});
 
 NodeTest.test("requires a completed terminal event from the correct session", () => {
   const end = {
