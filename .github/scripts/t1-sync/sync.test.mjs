@@ -9,7 +9,7 @@ import { mergeCatalog, editable, pack, unpack } from "./resolve-conflicts.mjs";
 import { canPushMain, checkTests, makeCommit, modeFor, replayTarget, publishGit } from "./sync.mjs";
 import { testContext, testProblem, testPath, verificationTests } from "./test-policy.mjs";
 import { audit, repair } from "./candidate.mjs";
-import { meter } from "./meter.mjs";
+import { inputRate, meter, reservation } from "./meter.mjs";
 import { completed } from "./headless.mjs";
 
 // A parent pre-commit check may run with a temporary index. Keep all fixture writes local.
@@ -422,6 +422,14 @@ NodeTest.test("requires a completed terminal event from the correct session", ()
 });
 
 NodeTest.test("gateway enforces model, cost, usage and credential boundaries", async () => {
+  const clock = (time) => Date.parse("2026-12-29T" + time + ":00+08:00");
+  for (const time of ["08:45", "09:00", "11:59", "13:45", "14:00", "17:59"])
+    NodeAssert.equal(inputRate(clock(time)), 2);
+  for (const time of ["03:17", "08:44", "12:00", "13:44", "18:00"])
+    NodeAssert.equal(inputRate(clock(time)), 1);
+  NodeAssert.equal(inputRate(Date.parse("2026-12-27T10:00:00+08:00")), 1);
+  NodeAssert.equal(reservation(1317000, 16384, 2), 2228224);
+  NodeAssert.ok(1504000 + reservation(1317000, 16384, 2) < 4250000);
   for (const mode of [
     "ok",
     "no-usage",
@@ -437,6 +445,7 @@ NodeTest.test("gateway enforces model, cost, usage and credential boundaries", a
     let calls = 0;
     const gateway = meter({
       key: "server-secret",
+      now: () => clock(mode === "retry" ? "03:17" : "09:00"),
       delay: async () => {},
       token: "temporary",
       state,
@@ -499,7 +508,7 @@ NodeTest.test("gateway enforces model, cost, usage and credential boundaries", a
       });
       if (mode === "ok" || mode === "retry") {
         gateway.check();
-        NodeAssert.equal(state.spent, 281);
+        NodeAssert.equal(state.spent, mode === "retry" ? 141 : 281);
       } else NodeAssert.throws(() => gateway.check());
       NodeAssert.equal(
         calls,
