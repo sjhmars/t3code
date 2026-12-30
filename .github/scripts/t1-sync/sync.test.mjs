@@ -7,7 +7,15 @@ import * as NodePath from "node:path";
 import * as NodeTest from "node:test";
 import { assemble, marker, repo, restoreCatalogs } from "./merge.mjs";
 import { mergeCatalog, editable, pack, unpack } from "./resolve-conflicts.mjs";
-import { canPushMain, checkTests, makeCommit, modeFor, replayTarget, publishGit } from "./sync.mjs";
+import {
+  canPushMain,
+  checkTests,
+  failureDetails,
+  makeCommit,
+  modeFor,
+  replayTarget,
+  publishGit,
+} from "./sync.mjs";
 import { testContext, testProblem, testPath, verificationTests } from "./test-policy.mjs";
 import { audit, repair } from "./candidate.mjs";
 import { budgetLimit, formatCny, inputRate, meter } from "./meter.mjs";
@@ -464,6 +472,146 @@ NodeTest.test(
   },
 );
 
+NodeTest.test(
+  "sync registers only upstream workflow scripts and adapts the masked ShipIt suite",
+  async (t) => {
+    const suite = "apps/desktop/src/updates/DesktopUpdates.test.ts";
+    const script = ".github/scripts/fork-archives.cjs";
+    const knip = "knip.jsonc";
+    const config = [
+      '      "entry": [',
+      "        // T1 upstream workflow entries (generated)",
+      '        ".github/scripts/retired.cjs",',
+      "        // End T1 upstream workflow entries",
+      '        ".github/scripts/manual.cjs",',
+      "      ],",
+    ].join("\n");
+    const sample = "  \"Request failed: password='simulated-secret'\",";
+    const original =
+      'import { X } from "@t3tools/contracts/ipc";\nconst inputs = [\n' + sample + "\n];\n";
+    const next =
+      original +
+      'it("keeps the installed macOS app name", () => {\n' +
+      "  const path = `/Library/Caches/com.t3tools.t3code.ShipIt/ShipItState.plist`;\n" +
+      "  assert.equal(read(path).useUpdateBundleName, false);\n});\n";
+    const local = "  - run: node .github/scripts/local.cjs\n";
+    const f = fixture(
+      t,
+      { [suite]: original },
+      { [workflow]: local, [knip]: config },
+      {
+        [suite]: next,
+        [workflow]: [
+          "  - run: node .github/scripts/fork-archives.cjs",
+          "  - run: |",
+          "      node ./.github/scripts/fork-archives.cjs",
+          "      node .github/scripts/local.cjs",
+          "      node .github/scripts/manual.cjs",
+          "      node .github/scripts/missing.cjs",
+          "      # node .github/scripts/unused.cjs",
+          "      echo node .github/scripts/unused.cjs",
+          "      node .github/scripts/ignored.test.cjs",
+          "      node .github/scripts/${SCRIPT}.cjs",
+          "      node .github/scripts/../workflows/ignored.cjs",
+          "    env:",
+          "      NAME: node .github/scripts/unused.cjs",
+        ].join("\n"),
+        [script]: "throw Error('never run during sync');",
+        ".github/scripts/manual.cjs": "",
+        ".github/scripts/local.cjs": "",
+        ".github/scripts/unused.cjs": "",
+        ".github/scripts/ignored.test.cjs": "",
+      },
+    );
+    const policy = { tests: [suite] };
+    const plan = f.build({}, policy);
+    NodeAssert.deepEqual(plan.blocked, []);
+    NodeAssert.deepEqual(plan.workflowEntries, [script]);
+    NodeAssert.equal(f.git(["show", plan.tree + ":" + workflow]), local.trimEnd());
+    NodeAssert.equal(
+      f.git(["show", plan.tree + ":" + knip]),
+      config.replace(".github/scripts/retired.cjs", script),
+    );
+    NodeAssert.ok(plan.review.has(knip));
+    const state = fresh();
+    await repair(
+      f.db,
+      plan,
+      state,
+      () => {},
+      "",
+      async (root, _s, _kind, run) =>
+        run(async () => {
+          const path = NodePath.join(root, "work", suite);
+          const text = NodeFS.readFileSync(path, "utf8");
+          const context = NodeFS.readFileSync(
+            NodePath.join(root, "context", suite + ".json"),
+            "utf8",
+          );
+          NodeAssert.ok(text.includes("${DESKTOP_APP_ID}.ShipIt"));
+          NodeAssert.ok(
+            text.includes('import { DESKTOP_APP_ID } from "@t3tools/shared/desktopBrand"'),
+          );
+          NodeAssert.ok(!(text + context).includes("simulated-secret"));
+          NodeFS.writeFileSync(path, text + "// reviewed\n");
+          return "ok";
+        }),
+      testTools,
+    );
+    const merged = f.build(state, policy);
+    const final = f.git(["show", merged.tree + ":" + suite]);
+    NodeAssert.ok(final.includes(sample));
+    NodeAssert.ok(final.includes("assert.equal(read(path).useUpdateBundleName, false)"));
+    NodeAssert.ok(final.includes("${DESKTOP_APP_ID}.ShipIt"));
+    NodeAssert.equal(merged.tree, f.build(state, policy).tree);
+    NodeAssert.throws(() => f.build({ files: { [knip]: config } }, policy), /Invalid agent change/);
+    NodeAssert.throws(
+      () => f.build({ files: { [suite]: state.files[suite].replace("T1MASK0", "X") } }, policy),
+      /protected fixture/,
+    );
+    NodeAssert.equal(
+      testContext(suite, [original, original, next.replace("simulated-secret", "other-secret")]),
+      null,
+    );
+  },
+);
+
+NodeTest.test(
+  "repair diagnostics retain the failed test and diff across long runner output",
+  () => {
+    const title = "keeps the installed macOS app name when installing an update";
+    const file = "src/updates/DesktopUpdates.test.ts";
+    const noise = "stderr | src/Unrelated.test.ts:1 Error: noise\n".repeat(1000);
+    const log = [
+      "Unused files (1)",
+      ".github/scripts/fork-archives.cjs",
+      "   × " + title,
+      noise,
+      " FAIL   desktop  " + file + " > " + title,
+      "AssertionError: expected values to match",
+      "- Expected",
+      "+ Received",
+      '-   "useUpdateBundleName": false,',
+      '+   "useUpdateBundleName": true,',
+      " ❯ " + file + ":868:14",
+      noise,
+      "  FAIL  test (973 files)  1897.9s",
+    ].join("\n");
+    const details = failureDetails(log);
+    NodeAssert.ok(details.length <= 24000);
+    for (const required of [
+      "× " + title,
+      file + ":868:14",
+      ".github/scripts/fork-archives.cjs",
+      "Expected",
+      "Received",
+      '"useUpdateBundleName": false',
+      '"useUpdateBundleName": true',
+    ])
+      NodeAssert.ok(details.includes(required), required);
+  },
+);
+
 NodeTest.test("test edits cannot expose or replace protected fixture values", () => {
   const path = "apps/server/src/vcs/GitVcsDriverCore.test.ts";
   const value = 'const secret = "fake-for-the-unit-test";';
@@ -477,6 +625,14 @@ NodeTest.test("test edits cannot expose or replace protected fixture values", ()
     null,
   );
   NodeAssert.equal(testProblem(info, null), "cannot remove a related test");
+  const samples = '  "token=credential-example",\n  "Request failed: no route",';
+  const protectedSamples = testContext(path, [samples, samples, samples]);
+  NodeAssert.equal(protectedSamples.local, '  "T1MASK0",\n  "Request failed: no route",');
+  NodeAssert.equal(protectedSamples.restore(protectedSamples.local), samples);
+  NodeAssert.equal(
+    protectedSamples.maskDiff('   "token=credential-example",\n+new'),
+    '   "T1MASK0",\n+new',
+  );
   for (const bad of [
     "scripts/check-changed.test.ts",
     "apps/foo/vitest.config.test.ts",

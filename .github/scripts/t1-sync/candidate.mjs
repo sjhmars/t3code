@@ -272,7 +272,7 @@ export async function audit(db, plan, state, tested, passed, runner = withAgent)
       if ((!editable(path) && !testPath(path)) || (!baseline.has(path) && target.has(path)))
         continue;
       const base = local.get(path)?.id === target.get(path)?.id ? plan.upstream : plan.head;
-      const diff = db.git([
+      const raw = db.git([
         "--literal-pathspecs",
         "diff",
         "--no-ext-diff",
@@ -284,6 +284,7 @@ export async function audit(db, plan, state, tested, passed, runner = withAgent)
         "--",
         path,
       ]);
+      const diff = plan.tests.get(path)?.maskDiff(raw) ?? raw;
       if (!diff || !clean(diff)) continue;
       const id = selected.length;
       NodeFS.writeFileSync(root + "/context/" + id + ".diff", diff.slice(0, 60000));

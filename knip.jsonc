@@ -13,6 +13,8 @@
         ".coderabbit.config.ts",
         // scripts/i18n-untranslated.ts passes it to `vp lint --config`.
         "vite.i18n-audit.config.ts",
+        // T1 upstream workflow entries (generated)
+        // End T1 upstream workflow entries
         // T1 keeps the upstream release utilities available for manual runs without their workflows.
         ".github/scripts/mirror-play-apk.cjs",
         ".github/scripts/mobile-ios-preview-record.cjs",

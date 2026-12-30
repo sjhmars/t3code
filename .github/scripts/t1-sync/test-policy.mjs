@@ -45,27 +45,33 @@ export function relatedTests(base, local, upstream, required) {
   return related;
 }
 
-// Some Git tests contain fake credential literals outside the conflict. Only mask
-// identical standalone declarations on all sides, and restore them from Git alone.
-const declaration = /^([ \t]*const (?:secret|apiKey|token|password) = )"[^"\n]{12,}";[ \t]*$/gim;
+// Only standalone fixture literals shared by all three versions can be hidden.
+// A quoted element can contain several simulated credentials, so hide the whole string.
+const fixture =
+  /^(?:[ \t]*const (?:secret|apiKey|token|password) = "[^"\n]{12,}";|[ \t]*"(?=[^\r\n]*(?:\b(?:Bearer|Basic) +|(?:api[_-]?key|password|token|cookie|authorization) *[:=]))(?:[^"\\\r\n]|\\.)+",)[ \t]*$/gim;
 const reserved = /T1MASK\d+/;
 export function testContext(path, versions) {
   const original = versions.map((text) => text ?? "");
   if (original.some((text) => reserved.test(text))) return null;
-  const lines = original[0].match(declaration) ?? [];
+  const lines = original[0].match(fixture) ?? [];
+  if (original.some((text) => JSON.stringify(text.match(fixture) ?? []) !== JSON.stringify(lines)))
+    return null;
   const masked = lines.map((line, i) => line.replace(/".*"/, '"T1MASK' + i + '"'));
   const mask = (text) => {
-    if (text === null) return null;
+    if (text === null || masked.length === 0) return text;
     let i = 0;
-    return text.replace(declaration, (line) => (line === lines[i] ? masked[i++] : line));
+    return text.replace(fixture, (line) => (line === lines[i] ? masked[i++] : line));
   };
   const [base, local, upstream] = versions.map(mask);
   if (![base, local, upstream].every((text) => text === null || clean(text))) return null;
-  if (
-    lines.length &&
-    original.some((text) => JSON.stringify(text.match(declaration)) !== JSON.stringify(lines))
-  )
-    return null;
+  function maskDiff(diff) {
+    if (!lines.length) return diff;
+    // A diff can include only a subset of the fixtures, each with a Git line prefix.
+    return diff.replace(/^([-+ ])(.*)$/gm, (row, prefix, line) => {
+      const index = lines.indexOf(line);
+      return index < 0 ? row : prefix + masked[index];
+    });
+  }
   function restore(text) {
     let i = 0;
     const result = text.replace(/^.*T1MASK\d+.*$/gm, (line) =>
@@ -75,7 +81,7 @@ export function testContext(path, versions) {
       throw new Error("Changed protected fixture in " + path);
     return result;
   }
-  return { path, base, local, upstream, mask, restore };
+  return { path, base, local, upstream, mask, maskDiff, restore };
 }
 
 // Reject new bypasses even when a restored artifact skipped the editing loop.

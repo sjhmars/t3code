@@ -54,6 +54,9 @@ function report(plan, mode) {
       plan.review.size,
   );
   if (plan.base === plan.upstream) summary("没有新的上游提交。");
+  for (const path of plan.workflowEntries)
+    summary("- Knip 已登记上游工作流的独立脚本 `" + display(path) + "`");
+  if (plan.adaptedShipIt) summary("- macOS 更新测试使用 T1 的 DESKTOP_APP_ID 定位 ShipIt 缓存。");
   if (plan.tests.size) {
     summary("\n### 与 T1 功能一同合并和复核的测试\n");
     for (const path of plan.tests.keys()) summary("- `" + display(path) + "`");
@@ -212,17 +215,40 @@ export function checkTests(report, expected = checks.tests) {
     if (!passed) throw new Error("Skipped T1 tests in " + path);
   }
 }
+// Keep the failure report ahead of runner chatter. Vitest prints the suite and
+// assertion diff far below the first ×, often after thousands of passing tests.
+export function failureDetails(data) {
+  const lines = data.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "").split(/\r?\n/);
+  const headline = new Set();
+  const context = new Set();
+  const other = new Set();
+  for (const [i, line] of lines.entries()) {
+    if (
+      /^\s*(?:FAIL\b|TIMEOUT\b|❯\s+.*(?:\.test\.|\.spec\.)|[×✗]\s|Unused (?:files|dependencies)|\.github\/scripts\/|\w*Error:|(?:[-+]\s*)?(?:Expected|Received|Actual)\b)/i.test(
+        line,
+      )
+    ) {
+      headline.add(line.slice(0, 800));
+      for (const near of lines.slice(Math.max(0, i - 1), i + 13))
+        if (near.trim()) context.add(near.slice(0, 800));
+    } else if (/error\b|failed|\.([cm]?[jt]sx?)[:(]\d+|^(?:apps|packages|scripts)\//i.test(line)) {
+      other.add(line.slice(0, 500));
+    }
+  }
+  const fallback = [...other].join("\n").slice(-8000);
+  return [...new Set([...headline, ...context, fallback])].join("\n").trim().slice(0, 24000);
+}
+
 export async function runWorkflow(command) {
-  if (command === "diagnose") {
-    const data = NodeFS.readFileSync(process.argv[3], "utf8").replace(/\x1b\[[0-9;]*m/g, "");
-    const diagnostic = data
-      .split("\n")
-      .filter((l) => /error|fail|expected|actual|apps\/|packages\/|scripts\/|\.tsx?[:(]/i.test(l))
-      .map((l) => l.slice(0, 500))
-      .join("\n")
-      .slice(-24000);
+  if (command === "diagnose" || command === "show-failures") {
+    const diagnostic = failureDetails(NodeFS.readFileSync(process.argv[3], "utf8"));
     if (!diagnostic.trim()) throw new Error("No useful diagnostics for AI repair");
     if (!clean(diagnostic)) throw new Error("Sensitive diagnostic withheld");
+    if (command === "show-failures") {
+      // Prefix every line so test output cannot issue workflow commands.
+      for (const line of diagnostic.split("\n")) console.log("  | " + line);
+      return;
+    }
     output("diagnostic", pack(diagnostic));
     summary("验证失败，准备针对本次变更进行局部修复。");
     return;

@@ -92,6 +92,71 @@ function validPath(path) {
 const same = (a, b) => a?.mode === b?.mode && a?.id === b?.id;
 const regular = (file) => file?.mode === "100644";
 
+// Planning runs before dependency installation. Accept literal Node commands in run
+// steps only, without evaluating shell, expressions or an upstream workflow.
+function workflowScripts(db, tree) {
+  const scripts = new Set();
+  for (const [path, file] of tree) {
+    if (!/^\.github\/workflows\/[^/]+\.ya?ml$/.test(path) || !regular(file)) continue;
+    let block;
+    for (const line of db.blob(file.id).split("\n")) {
+      if (!line.trim() || line.trimStart().startsWith("#")) continue;
+      const step = /^(\s*(?:-\s+)?)run:\s*(.*)$/.exec(line);
+      if (step) block = /^[|>][-+]?\s*(?:#.*)?$/.test(step[2]) ? step[1].length : undefined;
+      else if (block !== undefined && line.search(/\S/) <= block) block = undefined;
+      if (!step && block === undefined) continue;
+      const command = step ? step[2].trim().replace(/^(["'])(.*)\1$/, "$2") : line.trimStart();
+      const match =
+        /^(?:exec\s+)?node\s+["']?(?:\.\/)?(\.github\/scripts\/[a-zA-Z0-9_-][\w.-]*\.[cm]?js)["']?(?:\s|$)/.exec(
+          command,
+        );
+      if (match && !/\.(test|spec)\.[cm]?js$/.test(match[1])) scripts.add(match[1]);
+    }
+  }
+  return scripts;
+}
+
+function workflowEntries(db, base, ours, theirs, candidate, source) {
+  const block =
+    /^(        \/\/ T1 upstream workflow entries \(generated\)\n)((?:        "\.github\/scripts\/[\w.-]+",\n)*)(        \/\/ End T1 upstream workflow entries)$/m;
+  const region = block.exec(source);
+  if (!region) throw new Error("Missing or modified T1 Knip entry block");
+  const manual = source.replace(block, "");
+  const local = workflowScripts(db, ours);
+  const entries = [...workflowScripts(db, theirs)]
+    .filter((path) => {
+      const quoted = JSON.stringify(path);
+      return (
+        (!base.has(path) || region[2].includes(quoted)) &&
+        !local.has(path) &&
+        !manual.includes(quoted) &&
+        regular(theirs.get(path)) &&
+        same(candidate(path), theirs.get(path))
+      );
+    })
+    .sort();
+  const rows = entries.map((path) => "        " + JSON.stringify(path) + ",\n").join("");
+  return { entries, text: source.replace(block, region[1] + rows + region[3]) };
+}
+
+const updateSuite = "apps/desktop/src/updates/DesktopUpdates.test.ts";
+function adaptShipItPath(source) {
+  const path = "/Library/Caches/com.t3tools.t3code.ShipIt/ShipItState.plist";
+  if (!source.includes(path + "`")) return source;
+  const adapted = source.replace(
+    path + "`",
+    "/Library/Caches/${DESKTOP_APP_ID}.ShipIt/ShipItState.plist`",
+  );
+  if (/^import \{ DESKTOP_APP_ID \} from "@t3tools\/shared\/desktopBrand";$/m.test(source))
+    return adapted;
+  const ipc = 'from "@t3tools/contracts/ipc";';
+  if (!source.includes(ipc)) throw new Error("Unexpected desktop update test imports");
+  return adapted.replace(
+    ipc,
+    ipc + '\nimport { DESKTOP_APP_ID } from "@t3tools/shared/desktopBrand";',
+  );
+}
+
 export function missingKeys(db, tree, read) {
   const keys = [];
   for (const app of ["web", "desktop", "mobile"]) {
@@ -258,6 +323,8 @@ export function assemble(db, head, upstream, state = {}, policy = checks) {
     pending: new Map(),
     tests: new Map(),
     changedTests: new Set(),
+    workflowEntries: [],
+    adaptedShipIt: false,
     merged: [],
     block(path, reason) {
       this.blocked.push({ path, reason });
@@ -267,6 +334,8 @@ export function assemble(db, head, upstream, state = {}, policy = checks) {
   const [base, ours, theirs] = [saved, head, upstream].map(db.tree);
   const related = relatedTests(base, ours, theirs, policy.tests);
   const files = new Map();
+  for (const tree of [ours, theirs])
+    for (const [path, file] of tree) if (workflow.test(path)) files.set(file.id, file);
   for (const [path, u] of theirs) {
     const b = base.get(path),
       h = ours.get(path);
@@ -392,6 +461,33 @@ export function assemble(db, head, upstream, state = {}, policy = checks) {
           ? undefined
           : { mode: file.mode, id: db.hash(test ? test.restore(content) : content) },
       );
+    }
+    // Recreate the same bounded adaptations in planning, editing, verification and publication.
+    const candidate = (path) => (updates.has(path) ? updates.get(path) : ours.get(path));
+    const knip = "knip.jsonc";
+    if (regular(candidate(knip))) {
+      const source = db.blob(candidate(knip).id);
+      const { entries, text } = workflowEntries(db, base, ours, theirs, candidate, source);
+      result.workflowEntries = entries;
+      if (text !== source) {
+        updates.set(knip, { mode: "100644", id: db.hash(text) });
+        result.changed.add(knip);
+        result.review.add(knip);
+      }
+    }
+    if (
+      result.tests.has(updateSuite) &&
+      !result.pending.has(updateSuite) &&
+      regular(candidate(updateSuite))
+    ) {
+      const source = db.blob(candidate(updateSuite).id);
+      const adapted = adaptShipItPath(source);
+      if (source !== adapted) {
+        updates.set(updateSuite, { mode: "100644", id: db.hash(adapted) });
+        result.changed.add(updateSuite);
+        result.changedTests.add(updateSuite);
+        result.adaptedShipIt = true;
+      }
     }
     updates.set(marker, { mode: "100644", id: db.hash(upstream + "\n") });
     db.git(["read-tree", head], index);

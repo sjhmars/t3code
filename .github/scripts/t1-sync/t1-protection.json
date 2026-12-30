@@ -9,6 +9,7 @@
     "apps/web/src/components/settings/ProviderSettingsPanel.environment.browser.test.tsx",
     "apps/desktop/src/app/DesktopAppIdentity.test.ts",
     "apps/desktop/src/app/DesktopUserData.test.ts",
+    "apps/desktop/src/updates/DesktopUpdates.test.ts",
     "apps/server/src/provider/dsh/dshCredentials.test.ts",
     "apps/server/src/provider/dsh/dshInstallation.test.ts",
     "apps/server/src/provider/dsh/dshHandshake.test.ts",
