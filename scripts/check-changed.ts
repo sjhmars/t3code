@@ -69,9 +69,11 @@ export const compactStepOutput = (output: string, maxLines = 40): string => {
   const lines = raw.slice(first);
   if (lines.length <= maxLines) return lines.join("\n");
   let firstDiag = -1;
+  let assertion = -1;
   for (let index = 0; index < lines.length; index++) {
     const rawLine = lines[index]!;
     const line = rawLine.includes("\u001b[") ? rawLine.replace(ANSI_ESCAPE, "") : rawLine;
+    if (/^\s*AssertionError:/.test(line)) assertion = index;
     if (PRIMARY_DIAGNOSTIC_LINE.test(line)) {
       firstDiag = index;
       break;
@@ -79,10 +81,16 @@ export const compactStepOutput = (output: string, maxLines = 40): string => {
     if (firstDiag < 0 && FALLBACK_DIAGNOSTIC_LINE.test(line)) firstDiag = index;
   }
   if (firstDiag >= 0) {
-    const start = Math.min(Math.max(0, firstDiag - 2), Math.max(0, lines.length - maxLines));
+    let start = Math.min(Math.max(0, firstDiag - 2), Math.max(0, lines.length - maxLines));
     const end = Math.min(lines.length, start + maxLines);
     const out: Array<string> = [];
-    if (start > 0) out.push(`... (${start} earlier lines omitted)`);
+    // stderr can arrive before the stdout block containing the suite name.
+    // Reserve one context line for the assertion without displacing the failure.
+    if (assertion >= 0 && assertion < start && start < firstDiag) {
+      out.push(lines[assertion]!);
+      start += 1;
+    }
+    if (start > 0) out.push(`... (${start - out.length} earlier lines omitted)`);
     out.push(...lines.slice(start, end));
     if (end < lines.length) {
       out.push(
@@ -265,7 +273,9 @@ export const ignoredCheckInputs = Effect.fn("checkChanged.ignoredCheckInputs")(f
   const size = Math.max(1, Math.floor(30_000 / (longest + 16)));
   for (let start = 0; start < directories.length; start += size) {
     const batch = directories.slice(start, start + size).map((dir) => `:(literal)${dir}`);
-    files.push(...(yield* list([...ignored, "--", ":(literal).git/", ...batch])));
+    // Large ignored directories can exceed the engine limit for function arguments.
+    for (const file of yield* list([...ignored, "--", ":(literal).git/", ...batch]))
+      files.push(file);
   }
   // A nested repository is listed by its directory, as the old pathspecs listed it.
   return files

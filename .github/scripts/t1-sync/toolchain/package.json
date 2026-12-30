@@ -2,9 +2,6 @@
   "name": "t1-headless-ci",
   "private": true,
   "dependencies": {
-    "@babel/parser": "7.29.18",
-    "@deepseek-ai/dsh": "0.4.0-rc.1",
-    "oxfmt": "0.81.0",
-    "typescript": "6.0.3"
+    "@deepseek-ai/dsh": "0.4.0-rc.1"
   }
 }

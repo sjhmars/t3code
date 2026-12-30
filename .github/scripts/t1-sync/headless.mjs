@@ -7,8 +7,42 @@ import * as NodeReadline from "node:readline";
 import { budgetLimit, meter } from "./meter.mjs";
 import { instructions } from "./resolve-conflicts.mjs";
 
-const image =
-  "node:26.15.1-bookworm@sha256:46b1474ea201f33d5e7e48161021d9951de265d886ec0e638ebfb430ac3e84be";
+const bind = (source, target, ro = true) => ["-v", source + ":" + target + (ro ? ":ro" : "")];
+
+export function containerArgs(root, work, role, user = process.getuid() + ":" + process.getgid()) {
+  const install = role === "install";
+  if (!["install", "verify", "agent"].includes(role)) throw new Error("Unknown worker role");
+  return [
+    "run",
+    "--rm",
+    "--init",
+    "--cap-drop=ALL",
+    "--security-opt=no-new-privileges",
+    "--user",
+    user,
+    "--read-only",
+    "--tmpfs",
+    "/tmp:rw,exec,nosuid,nodev,size=6g",
+    "--shm-size=1g",
+    "--pids-limit=2048",
+    "-w",
+    "/work",
+    ...bind(root + "/passwd", "/etc/passwd", true),
+    ...bind(work, "/work", false),
+    ...bind(root + "/browsers", "/browsers", !install),
+    ...bind(NodePath.resolve(import.meta.dirname, "../.."), "/control", true),
+    ...(install ? bind(root + "/store", "/store", false) : []),
+    // check:changed resolves dependency manifests in a new temporary directory.
+    // Only the agent gets the metered socket, and it never gets a network interface.
+    ...(role === "agent" ? ["--network=none"] : []),
+    "-e",
+    "HOME=/tmp",
+    "-e",
+    "USER=agent",
+    "-e",
+    "SHELL=/bin/bash",
+  ];
+}
 
 export function completed(code, event, expected) {
   if (
@@ -27,6 +61,18 @@ export function temporary() {
   const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t1-dsh-"));
   for (const name of ["work", "home", "context", "gateway"])
     NodeFS.mkdirSync(NodePath.join(root, name));
+  // GitHub's runner UID need not exist in the stock Node image.
+  const user = process.getuid(),
+    group = process.getgid();
+  NodeFS.writeFileSync(
+    root + "/passwd",
+    "root:x:0:0:root:/root:/bin/sh\nagent:x:" +
+      user +
+      ":" +
+      group +
+      ":agent:/home/agent:/bin/bash\n",
+  );
+  NodeFS.mkdirSync(root + "/browsers");
   return root;
 }
 
@@ -92,7 +138,7 @@ export async function withAgent(root, state, kind, callback) {
   const { MODEL, DEEPSEEK_API_KEY: key, BUDGET, TOOL_DIR: tools } = process.env;
   if (MODEL && MODEL !== "deepseek-flash") throw new Error("Unsupported Headless model");
   const token = "sk-" + NodeCrypto.randomBytes(20).toString("hex");
-  const readonly = kind === "audit";
+
   const gateway = meter({
     key,
     token,
@@ -100,49 +146,20 @@ export async function withAgent(root, state, kind, callback) {
     limit: budgetLimit(BUDGET),
   });
   const socket = NodePath.join(root, "gateway", "model.sock");
-  const bind = (source, target, ro = true) => ["-v", source + ":" + target + (ro ? ":ro" : "")];
-  // GitHub's runner UID need not exist in the stock Node image.
-  const user = process.getuid(),
-    group = process.getgid();
-  NodeFS.writeFileSync(
-    root + "/passwd",
-    "root:x:0:0:root:/root:/bin/sh\nagent:x:" +
-      user +
-      ":" +
-      group +
-      ":agent:/home/agent:/bin/bash\n",
-  );
   let session;
   await gateway.listen(socket);
   try {
     const run = async (prompt) => {
       const args = [
-        "run",
-        "--rm",
+        ...containerArgs(root, root + "/work", "agent"),
         "-i",
-        "--network=none",
-        "--cap-drop=ALL",
-        "--security-opt=no-new-privileges",
-        "--pids-limit=256",
-        "--memory=4g",
-        "--read-only",
-        "--tmpfs",
-        "/tmp:rw,nosuid,size=512m",
-        "--user",
-        process.getuid() + ":" + process.getgid(),
-        "-w",
-        "/work",
-        ...bind(root + "/passwd", "/etc/passwd"),
-        ...bind(tools, "/tools"),
+        ...bind(tools, "/tools", true),
         ...bind(NodePath.join(import.meta.dirname, "bridge.mjs"), "/bridge.mjs"),
-        ...bind(root + "/work", "/work", readonly),
-        ...bind(root + "/context", "/context"),
+        ...bind(root + "/context", "/context", true),
         ...bind(root + "/home", "/home/agent", false),
-        ...bind(root + "/gateway", "/gateway"),
+        ...bind(root + "/gateway", "/gateway", true),
         "-e",
         "HOME=/home/agent",
-        "-e",
-        "USER=agent",
         // Load the locked Linux prebuild from /tools. A shared library copied to
         // Docker's noexec tmpfs cannot be mapped with executable permissions.
         "-e",
@@ -150,13 +167,11 @@ export async function withAgent(root, state, kind, callback) {
         "-e",
         "NARB_DISABLE_LOCAL_BUILD=1",
         "-e",
-        "SHELL=/bin/bash",
-        "-e",
         "DSH_HOME=/home/agent/.dsh",
         "-e",
         "DEEPSEEK_API_KEY=" + token,
-        image,
-        "node",
+        "t1-worker",
+        "/usr/local/bin/node",
         "/bridge.mjs",
         "--profile",
         "headless",
@@ -184,7 +199,7 @@ export async function withAgent(root, state, kind, callback) {
         session = result.sessionId;
         return result.text.trim();
       } finally {
-        // An over-budget final response must also stop a one-call audit.
+        // Reject even a completed edit if its last request crossed the budget.
         gateway.check();
       }
     };

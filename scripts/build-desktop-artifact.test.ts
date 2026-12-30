@@ -916,29 +916,34 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const workflow = yield* fs.readFileString(
-        yield* path.fromFileUrl(
-          new URL("../.github/workflows/desktop-macos-preview-publish.yml", import.meta.url),
-        ),
+      const directory = yield* path.fromFileUrl(new URL("../.github/workflows/", import.meta.url));
+      const workflows = (yield* fs.readDirectory(directory)).filter((name) =>
+        /\.ya?ml$/.test(name),
       );
-      const { jobs } = yield* Schema.decodeEffect(
-        fromYaml(
-          Schema.Struct({
-            jobs: Schema.Record(
-              Schema.String,
-              Schema.Struct({
-                uses: Schema.optional(Schema.String),
-                with: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
-              }),
-            ),
-          }),
-        ),
-      )(workflow);
-      const packaging = Object.values(jobs).filter(
-        (job) => job.uses === "./.github/workflows/release-desktop.yml",
-      );
-      assert.isNotEmpty(packaging);
-      for (const job of packaging) assert.strictEqual(job.with?.untrusted_bundle, true);
+      // T1 does not ship upstream preview workflows. Verify the actual fork's entry points too.
+      assert.include(workflows, "sync-t3-upstream.yml");
+      for (const name of workflows) {
+        const workflow = yield* fs.readFileString(path.join(directory, name));
+        const { jobs } = yield* Schema.decodeEffect(
+          fromYaml(
+            Schema.Struct({
+              jobs: Schema.Record(
+                Schema.String,
+                Schema.Struct({
+                  uses: Schema.optional(Schema.String),
+                  with: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
+                }),
+              ),
+            }),
+          ),
+        )(workflow);
+        const packaging = Object.values(jobs).filter(
+          (job) => job.uses === "./.github/workflows/release-desktop.yml",
+        );
+        if (name === "desktop-macos-preview-publish.yml") assert.isNotEmpty(packaging);
+        if (name === "sync-t3-upstream.yml") assert.isEmpty(packaging);
+        for (const job of packaging) assert.strictEqual(job.with?.untrusted_bundle, true);
+      }
     }),
   );
 

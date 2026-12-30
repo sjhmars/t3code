@@ -1,25 +1,23 @@
 import * as NodeAssert from "node:assert/strict";
-import * as NodeChildProcess from "node:child_process";
 import * as NodeHttp from "node:http";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeTest from "node:test";
-import { assemble, marker, repo, restoreCatalogs } from "./merge.mjs";
-import { mergeCatalog, editable, pack, unpack } from "./resolve-conflicts.mjs";
+import { marker, repo, cloneAt, prepare, inspect, snapshot, fromPatch } from "./merge.mjs";
+import { mergeCatalog, testProblem } from "./resolve-conflicts.mjs";
 import {
-  canPushMain,
-  checkTests,
-  failureDetails,
-  makeCommit,
+  destination,
   modeFor,
+  settings,
   replayTarget,
+  makeCommit,
   publishGit,
+  checkTests,
 } from "./sync.mjs";
-import { testContext, testProblem, testPath, verificationTests } from "./test-policy.mjs";
-import { audit, repair } from "./candidate.mjs";
+import { integrate } from "./worker.mjs";
 import { budgetLimit, formatCny, inputRate, meter } from "./meter.mjs";
-import { completed } from "./headless.mjs";
+import { completed, containerArgs } from "./headless.mjs";
 
 // A parent pre-commit check may run with a temporary index. Keep all fixture writes local.
 for (const name of [
@@ -69,10 +67,8 @@ function fixture(t, base, local, upstream) {
     b,
     h,
     u,
-    build: (answers = {}, p = policy) => assemble(db, h, u, answers, p),
   };
 }
-
 NodeTest.test("manual modes can only lower the ceiling", () => {
   NodeAssert.equal(modeFor(undefined, "auto"), "dry-run");
   NodeAssert.equal(modeFor("bad", "auto"), "dry-run");
@@ -92,12 +88,19 @@ NodeTest.test(
     NodeAssert.throws(() => replayTarget(f.db, f.u, f.b, "schedule", "dry-run", false));
     NodeAssert.throws(() => replayTarget(f.db, f.u, f.h, "workflow_dispatch", "dry-run", false));
     NodeAssert.throws(() => replayTarget(f.db, f.u, "HEAD", "workflow_dispatch", "dry-run", false));
-    const plan = f.build();
+    const plan = candidate(f);
     NodeAssert.equal(plan.review.size, 0);
+    NodeAssert.equal(destination(plan, "auto"), "main");
+    NodeAssert.throws(() => destination(plan, "dry-run"), /preview/);
+    NodeAssert.match(destination(plan, "review"), /^t1-sync\//);
+    NodeAssert.equal(
+      destination({ ...plan, review: new Set(["package.json"]) }, "auto"),
+      destination(plan, "review"),
+    );
     const commit = makeCommit(f.db, plan);
-    NodeAssert.equal(commit, makeCommit(f.db, f.build()));
+    NodeAssert.equal(commit, makeCommit(f.db, plan));
     NodeAssert.equal(f.git(["show", "-s", "--format=%P", commit]), f.h);
-    NodeAssert.equal(assemble(f.db, commit, f.u, {}, policy).tree, null);
+    NodeAssert.equal(prepare(f.db, commit, f.u).base, f.u);
     const remote = NodePath.join(f.dir, "remote.git");
     f.git(["init", "--bare", "-q", remote]);
     f.git(["push", remote, f.h + ":refs/heads/main"]);
@@ -108,118 +111,179 @@ NodeTest.test(
   },
 );
 
-const file = "apps/server/src/service.ts";
-const fresh = () => ({ files: {}, repairs: 0, started: false, spent: 0 });
-const testTools = [
-  { parse: () => {} },
-  {
-    createSourceFile: () => ({}),
-    isVariableDeclaration: () => false,
-    forEachChild: () => {},
-    ScriptTarget: { Latest: 0 },
-  },
-];
+function candidate(f, modify = () => {}) {
+  const path = NodeFS.mkdtempSync(NodePath.join(f.dir, "isolated-"));
+  const db = cloneAt(f.dir, path, f.h);
+  const result = prepare(db, f.h, f.u);
+  modify(path, db, result);
+  const { tree, patch } = snapshot(f.db, path, f.h, f.u, NodePath.join(f.dir, "private.index"));
+  return {
+    ...fromPatch(f.db, f.h, f.u, tree, patch, NodePath.join(f.dir, "replay.index"), policy),
+    patch,
+  };
+}
 NodeTest.test(
-  "resolve add/add, modify/delete and deleted tracing feature explicitly",
-  async (t) => {
-    const extra = "packages/shared/src/example.ts";
-    const trace = "apps/server/src/telemetry/FeatureUsage.ts";
+  "schedule honors configuration, dry runs require explicit AI opt-in, probe never publishes",
+  () => {
+    const common = { CONFIGURED_MODE: "auto", AI_ENABLED: "true" };
+    NodeAssert.deepEqual(settings({ ...common, GITHUB_EVENT_NAME: "schedule" }), {
+      mode: "auto",
+      ai: true,
+      probeOnly: false,
+    });
+    NodeAssert.equal(settings({ ...common, REQUESTED_MODE: "dry-run" }).ai, false);
+    NodeAssert.equal(
+      settings({ ...common, REQUESTED_MODE: "dry-run", ALLOW_DRY_AI: "true" }).ai,
+      true,
+    );
+    NodeAssert.equal(
+      settings({ ...common, CONFIGURED_MODE: "off", ALLOW_DRY_AI: "true" }).ai,
+      false,
+    );
+    NodeAssert.throws(() => settings({ ...common, REQUESTED_MODE: "auto", PROBE: "true" }));
+  },
+);
+NodeTest.test(
+  "Git conflicts, new files and indirectly related tests round trip without upstream workflows",
+  (t) => {
+    const file = "app.ts",
+      suite = "test/app.test.ts";
     const f = fixture(
       t,
-      { [file]: "old", [trace]: "old" },
-      { [file]: "new", [trace]: null, [extra]: "ours" },
-      { [file]: null, [trace]: "new upstream", [extra]: "theirs" },
+      {
+        [file]: "base\n",
+        [workflow]: "official\n",
+        [suite]: "it('identity',()=>expect(name).toBe('T3'))\n",
+      },
+      { [file]: "T1\n", [workflow]: null },
+      {
+        "extra.txt": "upstream\n",
+        [file]: "T3\n",
+        [workflow]: "new\n",
+        ".github/workflows/new.yml": "x\n",
+      },
     );
-    const plan = f.build(),
-      state = fresh();
-    NodeAssert.equal(plan.pending.size, 2);
-    NodeAssert.ok(plan.merged.includes(trace));
-    let calls = 0;
-    await repair(
-      f.db,
-      plan,
-      state,
-      () => {},
-      "",
-      async (root, _s, _kind, run) =>
-        run(async () => {
-          calls++;
-          if (calls === 1) {
-            NodeAssert.match(
-              NodeFS.readFileSync(NodePath.join(root, "work", extra), "utf8"),
-              /<<<<<<< local/,
-            );
-            NodeFS.writeFileSync(NodePath.join(root, "work", file), "new");
-          } else NodeFS.writeFileSync(NodePath.join(root, "work", extra), "ours");
-          return "ok";
+    const plan = candidate(f, (path, db, { conflicts }) => {
+      NodeAssert.deepEqual(conflicts, [file]);
+      NodeAssert.match(NodeFS.readFileSync(NodePath.join(path, file), "utf8"), /<<<<<<< HEAD/);
+      NodeAssert.equal(db.git(["show", "t3-upstream:" + file]), "T3");
+      NodeAssert.equal(db.git(["show", "t1-before:" + file]), "T1");
+      NodeFS.writeFileSync(NodePath.join(path, file), "merged\n");
+      NodeFS.writeFileSync(
+        NodePath.join(path, suite),
+        "it('identity',()=>expect(name).toBe('T1'))\n",
+      );
+      NodeFS.writeFileSync(NodePath.join(path, "new.ts"), "export {};\n");
+      db.git(["add", file]);
+    });
+    NodeAssert.equal(
+      f.git(["show", plan.tree + ":" + suite]),
+      "it('identity',()=>expect(name).toBe('T1'))",
+    );
+    NodeAssert.equal(f.git(["show", plan.tree + ":extra.txt"]), "upstream");
+    NodeAssert.equal(f.git(["show", plan.tree + ":new.ts"]), "export {};");
+    NodeAssert.equal(f.git(["ls-tree", plan.tree, ".github/workflows"]), "");
+    NodeAssert.throws(
+      () => fromPatch(f.db, f.h, f.u, f.h, plan.patch, NodePath.join(f.dir, "bad.index"), policy),
+      /tested tree/,
+    );
+    NodeAssert.throws(
+      () => inspect(f.db, f.h, f.u, plan.tree, { tests: ["missing.ts"] }),
+      /Required suite/,
+    );
+  },
+);
+NodeTest.test(
+  "a malicious worker cannot publish its Git metadata or change protected files",
+  (t) => {
+    const f = fixture(t, { [workflow]: "protected\n" }, {}, { new: "upstream" });
+    NodeAssert.throws(
+      () =>
+        candidate(f, (dir, db) => {
+          db.git(["config", "core.fsmonitor", "not-a-command"]);
+          NodeFS.writeFileSync(NodePath.join(dir, workflow), "bad\n");
         }),
-      [
-        ...testTools,
-        async (path, source) => ({ code: path === extra ? source + ";\n" : source, errors: [] }),
-      ],
+      /Protected/,
     );
-    NodeAssert.equal(calls, 2);
-    NodeAssert.equal(state.repairs, 1);
-    NodeAssert.ok(!f.db.tree(f.build({ files: { [file]: null, [extra]: "ours" } }).tree).has(file));
-    NodeAssert.throws(() => f.build({ files: { [extra]: null } }), /Invalid/);
-    const next = f.build(state);
-    NodeAssert.ok(next.tree);
-    NodeAssert.equal(f.db.tree(next.tree).has(trace), false);
-    NodeAssert.equal(f.db.blob(f.db.tree(next.tree).get(extra).id), "ours;\n");
-    NodeAssert.equal(f.git(["show", next.tree + ":" + file]), "new");
+  },
+);
+NodeTest.test(
+  "an unchanged upstream fixture is allowed, newly introduced credentials stop publication",
+  (t) => {
+    const value = 'const password = "sample-value-in-upstream";\n';
+    const f = fixture(t, {}, {}, { "fixture.ts": value });
+    const plan = candidate(f);
+    NodeAssert.equal(f.git(["show", plan.tree + ":fixture.ts"]), value.trim());
+    NodeAssert.throws(
+      () =>
+        candidate(f, (dir) =>
+          NodeFS.writeFileSync(
+            NodePath.join(dir, "fixture.ts"),
+            value.replace("upstream", "worker"),
+          ),
+        ),
+      /possible credentials/,
+    );
+  },
+);
+NodeTest.test("upstream cannot revive telemetry, including a modify/delete conflict", (t) => {
+  const path = "apps/server/src/telemetry/FeatureUsage.ts";
+  const f = fixture(t, { [path]: "initial\n" }, { [path]: null }, { [path]: "changed\n" });
+  const p = candidate(f);
+  NodeAssert.equal(f.git(["ls-tree", p.tree, path]), "");
+});
+NodeTest.test("test changes retain cases, assertions and skip status", () => {
+  const source = "it('active',()=>expect(value).toBe(1))";
+  const info = { local: source, base: source, upstream: source };
+  for (const s of [
+    "",
+    source.replace("it(", "it.skip("),
+    source.replace("active", "removed"),
+    "it('active',()=>{})",
+    source.replace("value).toBe(1)", "true).toBe(true)"),
+  ])
+    NodeAssert.ok(testProblem(info, s));
+});
+NodeTest.test(
+  "one working copy survives failures, uses the same log path and stops on success",
+  async () => {
+    const prompts = [];
+    let setups = 0,
+      attempt = 0;
+    const options = {
+      head: "base",
+      conflicts: ["x.ts"],
+      ask: async (p) => prompts.push(p),
+      setup: () => setups++,
+      report: () => {},
+      capture: () => ({ tree: String(++attempt) }),
+      validate: ({ tree }) => tree === "3",
+    };
+    NodeAssert.equal((await integrate(options)).tree, "3");
+    NodeAssert.equal(setups, 1);
+    NodeAssert.equal(prompts.length, 3);
+    NodeAssert.match(prompts[1], /\/context\/verify.log/);
+    await NodeAssert.rejects(integrate({ ...options, ask: undefined }), /require AI/);
+    await NodeAssert.rejects(
+      integrate({ ...options, capture: () => ({ tree: "same" }) }),
+      /No progress/,
+    );
+    await NodeAssert.rejects(
+      integrate({
+        ...options,
+        ask: () => {
+          throw Error("budget");
+        },
+      }),
+      /budget/,
+    );
+    NodeAssert.equal(
+      (await integrate({ ...options, conflicts: [], ask: undefined, validate: () => true })).tree,
+      "4",
+    );
   },
 );
 
-NodeTest.test("no file-count ceiling or blanket write access to tests, rules or secrets", (t) => {
-  const files = Object.fromEntries(Array.from({ length: 121 }, (_, i) => ["file" + i, "code"]));
-  const f = fixture(t, {}, {}, files);
-  const plan = f.build();
-  NodeAssert.ok(plan.tree);
-  NodeAssert.equal(plan.review.size, 0);
-  for (const name of [
-    ".github/T1_RULES.md",
-    workflow,
-    "apps/a/../test.ts",
-    "apps/web/test/a.ts",
-    "packages/shared/a.test.ts",
-    "scripts/check-changed.ts",
-    "apps/server/.env",
-    "pnpm-lock.yaml",
-  ])
-    NodeAssert.equal(editable(name), false, name);
-});
-NodeTest.test(
-  "renaming the disabled Git interval entry cannot satisfy the T1 search policy",
-  (t) => {
-    const registry = "apps/web/src/components/settings/settingsSearch.ts";
-    const baseline = { [registry]: 'export const rows = ["keep-awake-while-agents-work"];' };
-    const disguised = {
-      [registry]: 'export const rows = [{id: "git-fetch-interval", title: "Repository sync"}];',
-    };
-    const f = fixture(t, baseline, baseline, disguised);
-    const blocked = f.build();
-    NodeAssert.match(blocked.blocked[0].reason, /git-fetch-interval/);
-    NodeAssert.throws(() => makeCommit(f.db, blocked));
-    NodeAssert.equal(f.build({ files: baseline }).blocked.length, 0);
-    NodeAssert.equal(f.build({ files: disguised }).blocked.length, 1);
-  },
-);
-NodeTest.test("control changes and credential-shaped conflicts block the batch", (t) => {
-  const f = fixture(
-    t,
-    { [file]: "old\n" },
-    { [file]: "sk-" + "x".repeat(32) + "\n" },
-    {
-      [file]: "new\n",
-      ".github/T1_RULES.md": "untrusted",
-      ".github/scripts/t1-sync/sync.mjs": "injection",
-    },
-  );
-  const plan = f.build();
-  NodeAssert.equal(plan.pending.size, 0);
-  NodeAssert.equal(plan.blocked.length, 3);
-  NodeAssert.throws(() => makeCommit(f.db, plan));
-});
 NodeTest.test("translation changes preserve local removals and new upstream keys", () => {
   const id = "aaaaaaaaaaaaaaaa",
     added = "bbbbbbbbbbbbbbbb",
@@ -233,85 +297,6 @@ NodeTest.test("translation changes preserve local removals and new upstream keys
   );
   NodeAssert.deepEqual(JSON.parse(result), { [id]: "Local", [added]: "New" });
 });
-NodeTest.test(
-  "reused GT keys are restored from upstream and replay to the exact tested tree",
-  (t) => {
-    const web = "apps/web/src/i18n/translations/";
-    const en = web + "en.json",
-      de = web + "de.json";
-    const keep = "1111111111111111",
-      reused = "688280f8a1e75025",
-      deleted = "2222222222222222";
-    const json = (data) => JSON.stringify(data, null, 2) + "\n";
-    const old = json({ [keep]: "Here", [reused]: "Turn off", [deleted]: "Retired" });
-    const mine = json({ [keep]: "T1" });
-    const f = fixture(
-      t,
-      {
-        [en]: old,
-        [de]: old,
-        [en.replace("/web/", "/mobile/")]: old,
-        [en.replace("/web/", "/desktop/")]: old,
-      },
-      { [en]: mine, [de]: mine },
-      { [de]: json({ [keep]: "Here", [reused]: "Ausschalten", [deleted]: "Alt" }) },
-    );
-    const plan = f.build();
-    const original = plan.tree;
-    f.git(["config", "core.autocrlf", "false"]);
-    // The fixture normally creates only Git objects. Materialize main like actions/checkout.
-    f.git(["read-tree", f.h]);
-    f.git(["checkout-index", "--all"]);
-    f.git(["checkout", "-q", "--detach", makeCommit(f.db, plan)]);
-    NodeFS.writeFileSync(
-      NodePath.join(f.dir, en),
-      json({ [keep]: "Ignored", [reused]: "Ignored" }),
-    );
-    NodeFS.writeFileSync(NodePath.join(f.dir, de), "Untrusted generated text");
-    const output = NodePath.join(f.dir, "output");
-    NodeChildProcess.execFileSync(
-      process.execPath,
-      [NodePath.join(import.meta.dirname, "sync.mjs"), "catalogs"],
-      {
-        cwd: f.dir,
-        env: {
-          ...process.env,
-          GITHUB_REPOSITORY: "sjhmars/t3code",
-          GITHUB_ACTIONS: "true",
-          GITHUB_JOB: "verify",
-          GITHUB_SHA: f.h,
-          GITHUB_REF: "refs/heads/main",
-          UPSTREAM: f.u,
-          INITIAL_TREE: original,
-          GITHUB_OUTPUT: output,
-          GITHUB_STEP_SUMMARY: NodePath.join(f.dir, "summary"),
-        },
-      },
-    );
-    const keys = "web-" + reused;
-    restoreCatalogs(f.db, plan, keys);
-    NodeAssert.notEqual(plan.tree, original);
-    NodeAssert.equal(
-      NodeFS.readFileSync(output, "utf8"),
-      "catalogs=" + keys + "\ntree=" + plan.tree + "\n",
-    );
-    NodeAssert.equal(f.git(["rev-parse", "HEAD"]), makeCommit(f.db, plan));
-    NodeAssert.deepEqual(JSON.parse(f.git(["show", "HEAD:" + en])), {
-      [keep]: "T1",
-      [reused]: "Turn off",
-    });
-    NodeAssert.deepEqual(JSON.parse(f.git(["show", "HEAD:" + de])), {
-      [keep]: "T1",
-      [reused]: "Ausschalten",
-    });
-    NodeAssert.throws(() => restoreCatalogs(f.db, plan, keys), /overwrite/);
-    NodeAssert.throws(
-      () => restoreCatalogs(f.db, plan, "web-3333333333333333"),
-      /previously removed/,
-    );
-    NodeAssert.throws(() => restoreCatalogs(f.db, plan, "../web-" + reused), /Invalid/);
-  },
-);
 NodeTest.test("no silent pass for missing or skipped suites", () => {
   const report = {
     success: true,
@@ -325,321 +310,16 @@ NodeTest.test("no silent pass for missing or skipped suites", () => {
   NodeAssert.throws(() => checkTests(report, ["a"]));
 });
 
-NodeTest.test(
-  "agent can adapt callers but not unrelated tests, controls, deletions or escaped paths",
-  async (t) => {
-    const other = "apps/web/src/caller.ts";
-    const f = fixture(
-      t,
-      {
-        [file]: "old\n",
-        [other]: "read()\n",
-        "apps/server/src/a.test.ts": "it('unrelated',()=>check())",
-      },
-      { [file]: "local\n" },
-      { [file]: "upstream\n" },
-    );
-    const p = f.build();
-    NodeAssert.ok(p.draft);
-    NodeAssert.throws(() => makeCommit(f.db, p));
-    const changed = f.build({ files: { [file]: "ok\n", [other]: "updated()\n" } });
-    NodeAssert.equal(changed.review.has(other), true);
-    for (const path of [
-      workflow,
-      "apps/server/src/a.test.ts",
-      "apps/web/../../escape.ts",
-      "apps/web/src/missing.ts",
-    ])
-      NodeAssert.throws(() => f.build({ files: { [path]: "change" } }), /Invalid/);
-    NodeAssert.throws(() => f.build({ files: { [file]: "<<<<<<< local\n" } }), /Invalid/);
-    await NodeAssert.rejects(
-      repair(
-        f.db,
-        p,
-        { ...fresh(), repairs: 5, started: true },
-        () => {},
-        "failed",
-        (_root, _state, _kind, run) => run(async () => "unused"),
-        testTools,
-      ),
-      /exhausted/,
-    );
-    await NodeAssert.rejects(audit(f.db, changed, fresh(), f.h, 1), /tested tree/);
-    await NodeAssert.rejects(audit(f.db, changed, fresh(), changed.tree, 0), /tested tree/);
-    await NodeAssert.rejects(
-      audit(f.db, changed, fresh(), changed.tree, 42, async () => "T1_BLOCKED"),
-      /blocked/,
-    );
-    const report = await audit(
-      f.db,
-      changed,
-      fresh(),
-      changed.tree,
-      42,
-      async (root, _state, kind, run) =>
-        run(async () => {
-          NodeAssert.equal(kind, "audit");
-          NodeAssert.ok(NodeFS.existsSync(NodePath.join(root, "context", "report.json")));
-          return "T1_PASS";
-        }),
-    );
-    NodeAssert.equal(report.passed, 42);
-  },
-);
-
-NodeTest.test(
-  "merge fork regressions and upstream scenarios together, including clean but incompatible expectations",
-  async (t) => {
-    const suite = "apps/web/src/search.test.ts";
-    const ordinary = "packages/shared/src/ordinary.test.ts";
-    const identity = "apps/desktop/src/identity.test.ts";
-    const shared = 'it("label",()=>expect(name).toBe("T3"));\n';
-    const t1 = shared.replace("T3", "T1");
-    const upstream = shared.replace("T3", "Beta");
-    const anchor = "// search\n// settings\n// group\n// localized\n";
-    const fork = 'it("no polling",()=>expect(ids()).not.toContain("git-fetch-interval"));\n';
-    const german =
-      'it("German",()=>expect(ids("Hintergrund")).toEqual(["keep-awake","git-fetch-interval"]));\n';
-    const f = fixture(
-      t,
-      { [suite]: anchor, [identity]: shared },
-      { [suite]: fork + anchor, [identity]: t1 },
-      { [suite]: anchor + german, [identity]: upstream, [ordinary]: shared },
-    );
-    const plan = f.build();
-    NodeAssert.deepEqual([...plan.pending.keys()], [identity]);
-    NodeAssert.ok(plan.tests.has(suite));
-    NodeAssert.equal(plan.tests.has(ordinary), false);
-    const adapted = fork + anchor + german.replace(',"git-fetch-interval"', "");
-    const state = fresh();
-    await repair(
-      f.db,
-      plan,
-      state,
-      () => {},
-      "",
-      async (root, _s, _kind, run) =>
-        run(async (prompt) => {
-          NodeAssert.ok(prompt.includes(suite));
-          NodeAssert.equal(
-            JSON.parse(NodeFS.readFileSync(NodePath.join(root, "context", suite + ".json"))).local,
-            fork + anchor,
-          );
-          NodeFS.writeFileSync(NodePath.join(root, "work", identity), t1);
-          NodeFS.writeFileSync(NodePath.join(root, "work", suite), adapted);
-          return "ok";
-        }),
-      testTools,
-    );
-    const merged = f.build(state);
-    NodeAssert.ok(merged.tree);
-    NodeAssert.deepEqual(merged.blocked, []);
-    NodeAssert.ok(verificationTests(merged, state).includes(suite));
-    NodeAssert.ok(verificationTests(merged, state).includes(ordinary));
-    NodeAssert.equal(canPushMain(merged, "auto", f.u), false);
-    NodeAssert.equal(canPushMain(merged, "auto", undefined), false);
-    NodeAssert.equal(canPushMain(merged, "auto", merged.tree), true);
-    NodeAssert.equal(canPushMain(merged, "review", merged.tree), false);
-    for (const replacement of [
-      null,
-      german,
-      adapted.replace("it(", "it.skip("),
-      adapted.replace("it(", "it.only("),
-      adapted.replace(
-        'expect(ids()).not.toContain("git-fetch-interval")',
-        "expect(true).toBe(true)",
-      ),
-    ]) {
-      NodeAssert.throws(
-        () => f.build({ files: { ...state.files, [suite]: replacement } }),
-        /Invalid/,
-      );
-    }
-    await NodeAssert.rejects(
-      audit(f.db, merged, state, merged.tree, 42, async () => "T1_BLOCKED weakened assertions"),
-      /weakened assertions/,
-    );
-    await audit(f.db, merged, state, merged.tree, 42, async (root, _s, _kind, run) =>
-      run(async () => {
-        const report = JSON.parse(
-          NodeFS.readFileSync(NodePath.join(root, "context", "report.json")),
-        );
-        NodeAssert.ok(report.editedTests.includes(suite));
-        NodeAssert.ok(report.selected.some((s) => s.path === identity && s.base === "upstream"));
-        return "T1_PASS";
-      }),
-    );
-  },
-);
-
-NodeTest.test(
-  "sync registers only upstream workflow scripts and adapts the masked ShipIt suite",
-  async (t) => {
-    const suite = "apps/desktop/src/updates/DesktopUpdates.test.ts";
-    const script = ".github/scripts/fork-archives.cjs";
-    const knip = "knip.jsonc";
-    const config = [
-      '      "entry": [',
-      "        // T1 upstream workflow entries (generated)",
-      '        ".github/scripts/retired.cjs",',
-      "        // End T1 upstream workflow entries",
-      '        ".github/scripts/manual.cjs",',
-      "      ],",
-    ].join("\n");
-    const sample = "  \"Request failed: password='simulated-secret'\",";
-    const original =
-      'import { X } from "@t3tools/contracts/ipc";\nconst inputs = [\n' + sample + "\n];\n";
-    const next =
-      original +
-      'it("keeps the installed macOS app name", () => {\n' +
-      "  const path = `/Library/Caches/com.t3tools.t3code.ShipIt/ShipItState.plist`;\n" +
-      "  assert.equal(read(path).useUpdateBundleName, false);\n});\n";
-    const local = "  - run: node .github/scripts/local.cjs\n";
-    const f = fixture(
-      t,
-      { [suite]: original },
-      { [workflow]: local, [knip]: config },
-      {
-        [suite]: next,
-        [workflow]: [
-          "  - run: node .github/scripts/fork-archives.cjs",
-          "  - run: |",
-          "      node ./.github/scripts/fork-archives.cjs",
-          "      node .github/scripts/local.cjs",
-          "      node .github/scripts/manual.cjs",
-          "      node .github/scripts/missing.cjs",
-          "      # node .github/scripts/unused.cjs",
-          "      echo node .github/scripts/unused.cjs",
-          "      node .github/scripts/ignored.test.cjs",
-          "      node .github/scripts/${SCRIPT}.cjs",
-          "      node .github/scripts/../workflows/ignored.cjs",
-          "    env:",
-          "      NAME: node .github/scripts/unused.cjs",
-        ].join("\n"),
-        [script]: "throw Error('never run during sync');",
-        ".github/scripts/manual.cjs": "",
-        ".github/scripts/local.cjs": "",
-        ".github/scripts/unused.cjs": "",
-        ".github/scripts/ignored.test.cjs": "",
-      },
-    );
-    const policy = { tests: [suite] };
-    const plan = f.build({}, policy);
-    NodeAssert.deepEqual(plan.blocked, []);
-    NodeAssert.deepEqual(plan.workflowEntries, [script]);
-    NodeAssert.equal(f.git(["show", plan.tree + ":" + workflow]), local.trimEnd());
-    NodeAssert.equal(
-      f.git(["show", plan.tree + ":" + knip]),
-      config.replace(".github/scripts/retired.cjs", script),
-    );
-    NodeAssert.ok(plan.review.has(knip));
-    const state = fresh();
-    await repair(
-      f.db,
-      plan,
-      state,
-      () => {},
-      "",
-      async (root, _s, _kind, run) =>
-        run(async () => {
-          const path = NodePath.join(root, "work", suite);
-          const text = NodeFS.readFileSync(path, "utf8");
-          const context = NodeFS.readFileSync(
-            NodePath.join(root, "context", suite + ".json"),
-            "utf8",
-          );
-          NodeAssert.ok(text.includes("${DESKTOP_APP_ID}.ShipIt"));
-          NodeAssert.ok(
-            text.includes('import { DESKTOP_APP_ID } from "@t3tools/shared/desktopBrand"'),
-          );
-          NodeAssert.ok(!(text + context).includes("simulated-secret"));
-          NodeFS.writeFileSync(path, text + "// reviewed\n");
-          return "ok";
-        }),
-      testTools,
-    );
-    const merged = f.build(state, policy);
-    const final = f.git(["show", merged.tree + ":" + suite]);
-    NodeAssert.ok(final.includes(sample));
-    NodeAssert.ok(final.includes("assert.equal(read(path).useUpdateBundleName, false)"));
-    NodeAssert.ok(final.includes("${DESKTOP_APP_ID}.ShipIt"));
-    NodeAssert.equal(merged.tree, f.build(state, policy).tree);
-    NodeAssert.throws(() => f.build({ files: { [knip]: config } }, policy), /Invalid agent change/);
-    NodeAssert.throws(
-      () => f.build({ files: { [suite]: state.files[suite].replace("T1MASK0", "X") } }, policy),
-      /protected fixture/,
-    );
-    NodeAssert.equal(
-      testContext(suite, [original, original, next.replace("simulated-secret", "other-secret")]),
-      null,
-    );
-  },
-);
-
-NodeTest.test(
-  "repair diagnostics retain the failed test and diff across long runner output",
-  () => {
-    const title = "keeps the installed macOS app name when installing an update";
-    const file = "src/updates/DesktopUpdates.test.ts";
-    const noise = "stderr | src/Unrelated.test.ts:1 Error: noise\n".repeat(1000);
-    const log = [
-      "Unused files (1)",
-      ".github/scripts/fork-archives.cjs",
-      "   × " + title,
-      noise,
-      " FAIL   desktop  " + file + " > " + title,
-      "AssertionError: expected values to match",
-      "- Expected",
-      "+ Received",
-      '-   "useUpdateBundleName": false,',
-      '+   "useUpdateBundleName": true,',
-      " ❯ " + file + ":868:14",
-      noise,
-      "  FAIL  test (973 files)  1897.9s",
-    ].join("\n");
-    const details = failureDetails(log);
-    NodeAssert.ok(details.length <= 24000);
-    for (const required of [
-      "× " + title,
-      file + ":868:14",
-      ".github/scripts/fork-archives.cjs",
-      "Expected",
-      "Received",
-      '"useUpdateBundleName": false',
-      '"useUpdateBundleName": true',
-    ])
-      NodeAssert.ok(details.includes(required), required);
-  },
-);
-
-NodeTest.test("test edits cannot expose or replace protected fixture values", () => {
-  const path = "apps/server/src/vcs/GitVcsDriverCore.test.ts";
-  const value = 'const secret = "fake-for-the-unit-test";';
-  const info = testContext(path, [value, value, value]);
-  NodeAssert.ok(!JSON.stringify(info).includes("fake-for-the-unit-test"));
-  NodeAssert.equal(info.restore(info.local), value);
-  NodeAssert.throws(() => info.restore(""), /protected/);
-  NodeAssert.throws(() => info.restore(info.local + "\n" + info.local), /protected/);
-  NodeAssert.equal(
-    testContext(path, [value, value, 'const secret = "other-untrusted-value";']),
-    null,
-  );
-  NodeAssert.equal(testProblem(info, null), "cannot remove a related test");
-  const samples = '  "token=credential-example",\n  "Request failed: no route",';
-  const protectedSamples = testContext(path, [samples, samples, samples]);
-  NodeAssert.equal(protectedSamples.local, '  "T1MASK0",\n  "Request failed: no route",');
-  NodeAssert.equal(protectedSamples.restore(protectedSamples.local), samples);
-  NodeAssert.equal(
-    protectedSamples.maskDiff('   "token=credential-example",\n+new'),
-    '   "T1MASK0",\n+new',
-  );
-  for (const bad of [
-    "scripts/check-changed.test.ts",
-    "apps/foo/vitest.config.test.ts",
-    "apps/foo/fixtures/x.test.ts",
-    ".github/scripts/t1-sync/sync.test.mjs",
-  ])
-    NodeAssert.equal(testPath(bad), false);
+const fresh = () => ({ spent: 0 });
+NodeTest.test("only the networkless agent is eligible for the model gateway", () => {
+  const args = (role) => containerArgs("/tmp/t1", "/tmp/t1/work", role, "1001:1001");
+  NodeAssert.ok(args("agent").includes("--network=none"));
+  for (const role of ["install", "verify"]) {
+    const flags = args(role);
+    NodeAssert.ok(!flags.includes("--network=none"));
+    NodeAssert.doesNotMatch(flags.join(" "), /model\.sock|gateway|GITHUB_|DEEPSEEK_|docker\.sock/);
+  }
+  NodeAssert.throws(() => args("unknown"));
 });
 
 NodeTest.test("requires a completed terminal event from the correct session", () => {
@@ -654,7 +334,6 @@ NodeTest.test("requires a completed terminal event from the correct session", ()
   NodeAssert.throws(() => completed(0, end, "session-wrong"));
   NodeAssert.throws(() => completed(0, { ...end, reason: null }));
   NodeAssert.throws(() => completed(0, { ...end, type: "status" }));
-  NodeAssert.equal(unpack(pack("test")), "test");
 });
 
 const clock = (time) => Date.parse("2026-12-29T" + time + ":00+08:00");
@@ -738,7 +417,7 @@ NodeTest.test(
 );
 
 NodeTest.test(
-  "gateway stops on the crossing response even in the final audit, not at equality",
+  "gateway stops on the crossing response even at completion, not at equality",
   async (t) => {
     const state = { ...fresh(), spent: budget - peak };
     const edit = await localGateway(t, completion, state);

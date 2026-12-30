@@ -35,131 +35,20 @@ env:
   REQUESTED_MODE: ${{ github.event.inputs.mode }}
   AI_ENABLED: ${{ vars.T1_SYNC_AI_ENABLED }}
   ALLOW_DRY_AI: ${{ github.event.inputs.allow_dry_ai }}
+  REPLAY_UPSTREAM: ${{ github.event.inputs.replay_upstream }}
   PROBE: ${{ github.event.inputs.probe }}
 
 jobs:
-  plan:
+  sync:
     if: github.repository == 'sjhmars/t3code' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    outputs:
-      mode: ${{ steps.plan.outputs.mode }}
-      upstream: ${{ steps.plan.outputs.upstream }}
-      solve: ${{ steps.plan.outputs.solve }}
-      ai: ${{ steps.plan.outputs.ai }}
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: ${{ github.event.inputs.probe == 'true' && 1 || 0 }}
-          sparse-checkout: ${{ github.event.inputs.probe == 'true' && '.github' || '' }}
-          persist-credentials: false
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
-        with:
-          node-version: "26.15.1"
-          package-manager-cache: false
-      - name: Test sync policy offline
-        run: node --test .github/scripts/t1-sync/sync.test.mjs
-      - id: plan
-        env:
-          REPLAY_UPSTREAM: ${{ inputs.replay_upstream }}
-        run: node .github/scripts/t1-sync/sync.mjs plan
-
-  round0:
-    needs: plan
-    if: needs.plan.outputs.upstream != ''
-    uses: ./.github/workflows/t1-sync-round.yml
-    secrets:
-      DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
-    with:
-      upstream: ${{ needs.plan.outputs.upstream }}
-      attempt: 0
-      solve: ${{ needs.plan.outputs.solve == 'true' }}
-      retry: ${{ needs.plan.outputs.ai == 'true' }}
-
-  round1:
-    needs: [plan, round0]
-    if: needs.plan.outputs.ai == 'true' && needs.round0.outputs.diagnostic != ''
-    uses: ./.github/workflows/t1-sync-round.yml
-    secrets:
-      DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
-    with:
-      upstream: ${{ needs.plan.outputs.upstream }}
-      attempt: 1
-      solve: true
-      retry: ${{ needs.plan.outputs.ai == 'true' }}
-      state: ${{ needs.round0.outputs.state }}
-      diagnostic: ${{ needs.round0.outputs.diagnostic }}
-
-  round2:
-    needs: [plan, round1]
-    if: needs.plan.outputs.ai == 'true' && needs.round1.outputs.diagnostic != ''
-    uses: ./.github/workflows/t1-sync-round.yml
-    secrets:
-      DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
-    with:
-      upstream: ${{ needs.plan.outputs.upstream }}
-      attempt: 2
-      solve: true
-      retry: ${{ needs.plan.outputs.ai == 'true' }}
-      state: ${{ needs.round1.outputs.state }}
-      diagnostic: ${{ needs.round1.outputs.diagnostic }}
-
-  round3:
-    needs: [plan, round2]
-    if: needs.plan.outputs.ai == 'true' && needs.round2.outputs.diagnostic != ''
-    uses: ./.github/workflows/t1-sync-round.yml
-    secrets:
-      DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
-    with:
-      upstream: ${{ needs.plan.outputs.upstream }}
-      attempt: 3
-      solve: true
-      retry: true
-      state: ${{ needs.round2.outputs.state }}
-      diagnostic: ${{ needs.round2.outputs.diagnostic }}
-
-  round4:
-    needs: [plan, round3]
-    if: needs.plan.outputs.ai == 'true' && needs.round3.outputs.diagnostic != ''
-    uses: ./.github/workflows/t1-sync-round.yml
-    secrets:
-      DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
-    with:
-      upstream: ${{ needs.plan.outputs.upstream }}
-      attempt: 4
-      solve: true
-      retry: true
-      state: ${{ needs.round3.outputs.state }}
-      diagnostic: ${{ needs.round3.outputs.diagnostic }}
-
-  round5:
-    needs: [plan, round4]
-    if: needs.plan.outputs.ai == 'true' && needs.round4.outputs.diagnostic != ''
-    uses: ./.github/workflows/t1-sync-round.yml
-    secrets:
-      DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
-    with:
-      upstream: ${{ needs.plan.outputs.upstream }}
-      attempt: 5
-      solve: true
-      retry: false
-      state: ${{ needs.round4.outputs.state }}
-      diagnostic: ${{ needs.round4.outputs.diagnostic }}
-
-  audit:
-    needs: [plan, round0, round1, round2, round3, round4, round5]
-    if: >-
-      ${{ !cancelled() && !failure() &&
-      (needs.round0.outputs.tree || needs.round1.outputs.tree || needs.round2.outputs.tree || needs.round3.outputs.tree || needs.round4.outputs.tree || needs.round5.outputs.tree) &&
-      needs.plan.outputs.ai == 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 360
     environment: t1-sync-ai
     outputs:
-      tree: ${{ steps.audit.outputs.tree }}
+      tree: ${{ steps.merge.outputs.tree }}
+      upstream: ${{ steps.merge.outputs.upstream }}
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
@@ -168,59 +57,51 @@ jobs:
         with:
           node-version: "26.15.1"
           package-manager-cache: false
-      - name: Restore locked Harness package cache
-        id: packages
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: ${{ runner.temp }}/h-npm
-          key: t1-headless-v1-${{ runner.os }}-${{ runner.arch }}-26.15.1-${{ hashFiles('.github/scripts/t1-sync/toolchain/package-lock.json') }}
-      - name: Install verified Headless dependencies outside the checkout
+      - name: Check upstream and pin this run
+        id: plan
+        run: node .github/scripts/t1-sync/sync.mjs plan
+      - name: Test sync policy offline
+        if: steps.plan.outputs.target != ''
+        run: node --test .github/scripts/t1-sync/sync.test.mjs
+      - name: Prepare isolated Linux build and test environment
+        if: steps.plan.outputs.target != ''
+        run: docker build -t t1-worker - < .github/scripts/t1-sync/Dockerfile
+      - name: Install official Headless outside the working tree
+        if: steps.plan.outputs.ai == 'true'
         run: |
           mkdir "$RUNNER_TEMP/tools"
           cp .github/scripts/t1-sync/toolchain/package*.json "$RUNNER_TEMP/tools/"
           cd "$RUNNER_TEMP/tools"
-          npm ci --ignore-scripts --no-audit --no-fund --prefer-offline --cache "$RUNNER_TEMP/h-npm"
-          echo "TOOL_DIR=$RUNNER_TEMP/tools" >> "$GITHUB_ENV"
-      - name: Save dependency downloads before model or validation work
-        if: steps.packages.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: ${{ runner.temp }}/h-npm
-          key: ${{ steps.packages.outputs.cache-primary-key }}
-      - name: Restore bounded source edits
-        if: needs.round5.outputs.state || needs.round4.outputs.state || needs.round3.outputs.state || needs.round2.outputs.state || needs.round1.outputs.state || needs.round0.outputs.state
-        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
-        with:
-          name: t1-edits-${{ github.run_attempt }}-${{ needs.round5.outputs.state || needs.round4.outputs.state || needs.round3.outputs.state || needs.round2.outputs.state || needs.round1.outputs.state || needs.round0.outputs.state }}
-          path: ${{ runner.temp }}
-      - id: audit
-        name: Review the tested T1 functionality with DeepSeek
+          npm ci --ignore-scripts --no-audit --no-fund
+      - name: Merge with Git, let DSH repair and test, then verify a clean copy
+        if: steps.plan.outputs.target != ''
+        id: merge
         env:
+          UPSTREAM: ${{ steps.plan.outputs.target }}
+          TOOL_DIR: ${{ runner.temp }}/tools
           MODEL: ${{ vars.T1_SYNC_MODEL }}
           BUDGET: ${{ vars.T1_SYNC_BUDGET_CNY }}
-          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
-          PASSED: ${{ needs.round5.outputs.passed || needs.round4.outputs.passed || needs.round3.outputs.passed || needs.round2.outputs.passed || needs.round1.outputs.passed || needs.round0.outputs.passed }}
-          UPSTREAM: ${{ needs.plan.outputs.upstream }}
-          STATE: ${{ needs.round5.outputs.state || needs.round4.outputs.state || needs.round3.outputs.state || needs.round2.outputs.state || needs.round1.outputs.state || needs.round0.outputs.state }}
-          TESTED_TREE: ${{ needs.round5.outputs.tree || needs.round4.outputs.tree || needs.round3.outputs.tree || needs.round2.outputs.tree || needs.round1.outputs.tree || needs.round0.outputs.tree }}
-          RESTORE_KEYS: ${{ needs.round5.outputs.catalogs || needs.round4.outputs.catalogs || needs.round3.outputs.catalogs || needs.round2.outputs.catalogs || needs.round1.outputs.catalogs || needs.round0.outputs.catalogs }}
-        run: node .github/scripts/t1-sync/sync.mjs audit
+          DEEPSEEK_API_KEY: ${{ steps.plan.outputs.ai == 'true' && secrets.DEEPSEEK_API_KEY || '' }}
+        run: node .github/scripts/t1-sync/sync.mjs run
+      - name: Pass only verified changes to the publisher
+        if: steps.merge.outputs.tree != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: t1-tested-${{ github.run_attempt }}-${{ steps.merge.outputs.tree }}
+          path: ${{ runner.temp }}/candidate.patch
+          if-no-files-found: error
+          retention-days: 5
 
   publish:
-    needs: [plan, round0, round1, round2, round3, round4, round5, audit]
-    if: >-
-      ${{ !cancelled() && !failure() &&
-      (needs.round0.outputs.tree || needs.round1.outputs.tree || needs.round2.outputs.tree || needs.round3.outputs.tree || needs.round4.outputs.tree || needs.round5.outputs.tree) &&
-      ((needs.plan.outputs.ai == 'true' && needs.audit.result == 'success' && needs.audit.outputs.tree != '') ||
-       (needs.plan.outputs.ai == 'false' && needs.audit.result == 'skipped')) &&
-      (needs.plan.outputs.mode == 'auto' || needs.plan.outputs.mode == 'review') }}
+    needs: sync
+    if: needs.sync.outputs.tree != '' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
       pull-requests: write
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
@@ -229,19 +110,13 @@ jobs:
         with:
           node-version: "26.15.1"
           package-manager-cache: false
-      - name: Restore bounded source edits
-        if: needs.round5.outputs.state || needs.round4.outputs.state || needs.round3.outputs.state || needs.round2.outputs.state || needs.round1.outputs.state || needs.round0.outputs.state
-        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
         with:
-          name: t1-edits-${{ github.run_attempt }}-${{ needs.round5.outputs.state || needs.round4.outputs.state || needs.round3.outputs.state || needs.round2.outputs.state || needs.round1.outputs.state || needs.round0.outputs.state }}
+          name: t1-tested-${{ github.run_attempt }}-${{ needs.sync.outputs.tree }}
           path: ${{ runner.temp }}
-      # Do not check out or execute the candidate in the write-capable job.
-      - name: Recompute the tested tree and publish within policy
+      - name: Check the tested tree and publish without executing candidate code
         env:
-          AUDITED_TREE: ${{ needs.audit.outputs.tree }}
+          UPSTREAM: ${{ needs.sync.outputs.upstream }}
+          TESTED_TREE: ${{ needs.sync.outputs.tree }}
           GH_TOKEN: ${{ github.token }}
-          UPSTREAM: ${{ needs.plan.outputs.upstream }}
-          STATE: ${{ needs.round5.outputs.state || needs.round4.outputs.state || needs.round3.outputs.state || needs.round2.outputs.state || needs.round1.outputs.state || needs.round0.outputs.state }}
-          TESTED_TREE: ${{ needs.round5.outputs.tree || needs.round4.outputs.tree || needs.round3.outputs.tree || needs.round2.outputs.tree || needs.round1.outputs.tree || needs.round0.outputs.tree }}
-          RESTORE_KEYS: ${{ needs.round5.outputs.catalogs || needs.round4.outputs.catalogs || needs.round3.outputs.catalogs || needs.round2.outputs.catalogs || needs.round1.outputs.catalogs || needs.round0.outputs.catalogs }}
         run: node .github/scripts/t1-sync/sync.mjs publish

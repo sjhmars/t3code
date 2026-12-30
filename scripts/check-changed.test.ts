@@ -192,7 +192,7 @@ function launcherFixture() {
       console.log('fixture stdout: ' + args[0]);
       console.error('fixture stderr: ' + args[0]);
     }
-    process.exit(args[0] === process.env.FAIL_STEP ? 23 : 0);
+    process.exitCode = args[0] === process.env.FAIL_STEP ? 23 : 0;
   `,
   );
   // Select the Windows launcher without changing the Effect runtime's host platform.
@@ -346,6 +346,14 @@ it("extracts the first diagnostic line in compactStepOutput and handles non-diag
   expect(focused).toContain("FAIL");
   expect(focused).toContain("AssertionError: expected true to be false");
   expect(focused).toContain("more lines omitted; rerun without --compact for full output");
+
+  const reordered = compactStepOutput(
+    ["AssertionError: mismatch", ...Array(50).fill("ok"), "FAIL example.test.ts"].join("\n"),
+    6,
+  );
+  expect(reordered).toContain("AssertionError: mismatch");
+  expect(reordered).toContain("FAIL example.test.ts");
+  expect(reordered).toContain("46 earlier lines omitted");
 
   const plain = Array.from({ length: 20 }, (_, i) => `output ${i + 1}`).join("\n");
   const split = compactStepOutput(plain, 6);

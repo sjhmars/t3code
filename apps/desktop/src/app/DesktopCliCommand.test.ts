@@ -134,6 +134,41 @@ const fakePowerShell = (initial: string, inherited: Record<string, string> = {})
 
 const hasPosixShell = NodeChildProcess.spawnSync("sh", ["-c", "true"]).status === 0;
 
+// Windows test runners can lack SeCreateSymbolicLinkPrivilege. Exercise the Unix
+// installer there with file-backed links, including dangling links and exclusive creation.
+// Linux and macOS still use real symlinks.
+const posixLinks = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  if ((yield* HostProcess.Platform) !== "win32") return fs;
+  const prefix = "test-symlink:";
+  const readLink = (path: string) =>
+    fs
+      .readFileString(path)
+      .pipe(
+        Effect.flatMap((text) =>
+          text.startsWith(prefix) ? Effect.succeed(text.slice(prefix.length)) : fs.readLink(path),
+        ),
+      );
+  const follow = (path: string) => readLink(path).pipe(Effect.orElseSucceed(() => path));
+  const links: FileSystem.FileSystem = {
+    ...fs,
+    // Keep a real temporary directory on the current drive, using POSIX paths
+    // so the drive colon cannot split a simulated shell PATH.
+    makeTempDirectoryScoped: () =>
+      fs
+        .makeTempDirectoryScoped({ directory: process.cwd(), prefix: ".cli-test-" })
+        .pipe(Effect.map((dir) => dir.slice(2).replaceAll("\\", "/"))),
+    symlink: (target, link) => fs.writeFileString(link, prefix + target, { flag: "wx" }),
+    readLink,
+    stat: (path) => Effect.flatMap(follow(path), fs.stat),
+    readFileString: (path, encoding) =>
+      Effect.flatMap(follow(path), (target) => fs.readFileString(target, encoding)),
+    realPath: (path) => Effect.flatMap(follow(path), fs.realPath),
+    exists: (path) => Effect.flatMap(follow(path), fs.exists),
+  };
+  return links;
+});
+
 it.layer(NodeServices.layer)("DesktopCliCommand", (it) => {
   it.effect("links the launcher onto PATH and removes only that link", () =>
     Effect.gen(function* () {
@@ -201,7 +236,10 @@ it.layer(NodeServices.layer)("DesktopCliCommand", (it) => {
         expect(yield* fs.exists(upgradedLink)).toBe(false);
         expect((yield* upgraded.install).installedPath).toBe(upgradedLink);
       }
-    }),
+    }).pipe(
+      Effect.provideServiceEffect(FileSystem.FileSystem, posixLinks),
+      Effect.provide(Path.layer),
+    ),
   );
 
   it.effect("never replaces or removes a t3 it did not create", () =>
@@ -243,7 +281,10 @@ it.layer(NodeServices.layer)("DesktopCliCommand", (it) => {
       expect((yield* Effect.flip(command.install)).message).toContain("Could not set up");
       yield* command.uninstall;
       expect(yield* fs.readFileString(launcher)).toBe("npm's t3\n");
-    }),
+    }).pipe(
+      Effect.provideServiceEffect(FileSystem.FileSystem, posixLinks),
+      Effect.provide(Path.layer),
+    ),
   );
 
   it.effect("leaves the Windows PATH alone when it cannot be read", () =>
@@ -320,21 +361,25 @@ it.layer(NodeServices.layer)("DesktopCliCommand", (it) => {
     }),
   );
 
-  it.effect("round-trips an unexpanded user PATH through the Win32 registry", () =>
-    Effect.gen(function* () {
-      if ((yield* HostProcess.Platform) !== "win32") return;
-      // A throwaway HKCU subkey, never the real HKCU\Environment.
-      const subKey = `Software\\T3CodeCliPathTest_${yield* Random.nextIntBetween(0, 0xffffff)}`;
-      const koffi = yield* Effect.promise(() => import("koffi"));
-      const deleteKey = koffi
-        .load("advapi32.dll")
-        .func("__stdcall", "RegDeleteKeyW", "int32", ["intptr_t", "str16"]);
-      yield* Effect.addFinalizer(() => Effect.sync(() => deleteKey(-0x7fffffff, subKey)));
-      const store = DesktopCliCommand.makeWindowsUserPathStore(() => import("koffi"), subKey);
-      expect(yield* Effect.promise(() => store.read())).toBe("");
-      yield* Effect.promise(() => store.write("C:\\Alpha;%USERPROFILE%\\Beta"));
-      expect(yield* Effect.promise(() => store.read())).toBe("C:\\Alpha;%USERPROFILE%\\Beta");
-    }),
+  // oxlint-disable-next-line t3code/no-test-timeout-or-unreasoned-skip -- HWND_BROADCAST waits per window on a busy Windows desktop.
+  it.effect(
+    "round-trips an unexpanded user PATH through the Win32 registry",
+    () =>
+      Effect.gen(function* () {
+        if ((yield* HostProcess.Platform) !== "win32") return;
+        // A throwaway HKCU subkey, never the real HKCU\Environment.
+        const subKey = `Software\\T3CodeCliPathTest_${yield* Random.nextIntBetween(0, 0xffffff)}`;
+        const koffi = yield* Effect.promise(() => import("koffi"));
+        const deleteKey = koffi
+          .load("advapi32.dll")
+          .func("__stdcall", "RegDeleteKeyW", "int32", ["intptr_t", "str16"]);
+        yield* Effect.addFinalizer(() => Effect.sync(() => deleteKey(-0x7fffffff, subKey)));
+        const store = DesktopCliCommand.makeWindowsUserPathStore(() => import("koffi"), subKey);
+        expect(yield* Effect.promise(() => store.read())).toBe("");
+        yield* Effect.promise(() => store.write("C:\\Alpha;%USERPROFILE%\\Beta"));
+        expect(yield* Effect.promise(() => store.read())).toBe("C:\\Alpha;%USERPROFILE%\\Beta");
+      }),
+    60_000,
   );
   it.effect.skipIf(!hasPosixShell)(
     "in WSL-only mode installs t3 in the distro, where it follows the backend's runtime",
@@ -388,7 +433,7 @@ it.layer(NodeServices.layer)("DesktopCliCommand", (it) => {
         yield* fs.remove(aliasDir, { recursive: true });
 
         // Each app version stages a new runtime and prunes old ones; the backend moves `current`.
-        const runtimes = path.join(linuxHome, ".t3", "wsl-runtime");
+        const runtimes = path.join(linuxHome, ".t1", "wsl-runtime");
         for (const id of ["sha256-old", "sha256-new"]) {
           yield* fs.makeDirectory(path.join(runtimes, id), { recursive: true });
           yield* fs.writeFileString(

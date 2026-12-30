@@ -83,26 +83,24 @@ export function T1SessionImport({ disabled }: { readonly disabled?: boolean }) {
     } catch {
       interrupted = true;
       dismiss();
-    } finally {
-      if (imported > 0 || failed > 0 || interrupted || stop.current) {
-        const counts = gt`Imported ${imported} sessions. Failed: ${failed}. Unavailable attachments: ${missingAttachments}.`;
-        setNotice(
-          stop.current
-            ? gt`Import stopped. ${counts}`
-            : interrupted
-              ? gt`Import interrupted. ${counts}`
-              : counts,
-        );
-      }
-      setProgress(null);
-      setBusy(false);
     }
+    if (imported > 0 || failed > 0 || interrupted || stop.current) {
+      const counts = gt`Imported ${imported} sessions. Failed: ${failed}. Unavailable attachments: ${missingAttachments}.`;
+      setNotice(
+        stop.current
+          ? gt`Import stopped. ${counts}`
+          : interrupted
+            ? gt`Import interrupted. ${counts}`
+            : counts,
+      );
+    }
+    setProgress(null);
+    setBusy(false);
   };
 
   const request = async (action: T1DesktopAction) => {
     setBusy(true);
-    try {
-      const result = await invoke(action);
+    const handleResult = (result: T1DesktopResult) => {
       if (result.kind === "empty") return;
       setMissing(result.kind === "missing");
       switch (result.kind) {
@@ -157,11 +155,13 @@ export function T1SessionImport({ disabled }: { readonly disabled?: boolean }) {
         default:
           setNotice(gt`Local T3 session import is unavailable.`);
       }
+    };
+    try {
+      handleResult(await invoke(action));
     } catch {
       setNotice(gt`Local T3 session import is unavailable.`);
-    } finally {
-      setBusy(false);
     }
+    setBusy(false);
   };
   const toggle = (ids: ReadonlyArray<string>, checked: boolean) => {
     setSelected((current) => {

@@ -56,9 +56,8 @@ export function T1ConnectSettings() {
       }
     } catch {
       setFailed(true);
-    } finally {
-      setBusy(false);
     }
+    setBusy(false);
   };
   const askApproval = state.approvalLocked
     ? state.requireDeviceApproval
